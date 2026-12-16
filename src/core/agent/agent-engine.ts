@@ -18,6 +18,91 @@ export interface AgentEngineConfig {
   systemPrompt?: string;
 }
 
+/**
+ * Seleciona dinamicamente apenas as ferramentas relevantes ao pedido do usuário.
+ * Evita enviar todos os ~22 schemas JSON (~4.000 tokens) em turnos simples,
+ * reduzindo drasticamente o consumo de TPM no Groq e a latência do 1º token.
+ */
+function selectToolsForPrompt(
+  userInput: string,
+  allTools: ReturnType<ToolRegistry['getFunctionDefinitions']>
+): ReturnType<ToolRegistry['getFunctionDefinitions']> {
+  if (allTools.length <= 4) return allTools;
+
+  const norm = userInput
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+
+  const selectedNames = new Set<string>();
+
+  const buckets: Array<{ pattern: RegExp; tools: string[] }> = [
+    {
+      pattern: /\b(clima|tempo|chuva|chover|sol|temperatura|graus|previsao|calor|frio|umidade)\b/,
+      tools: ['consultar_clima'],
+    },
+    {
+      pattern: /\b(toca|tocar|toque|toquem|bota|botar|coloca|colocar|coloque|poe|ponha|ouvir|escutar|musica|musicas|cancao|faixa|banda|artista|album|som|youtube|yotube|iutube|spotify|video|podcast|playlist|fila|favorito|favorita|favoritar|radio|autoplay|pausa|pausar|parar|stop|retomar|continuar|pular|proxima|anterior|voltar|volume|aumentar|baixar|mutar)\b/,
+      tools: ['tocar_youtube', 'buscar_youtube', 'controlar_midia'],
+    },
+    {
+      pattern: /\b(liga|ligar|ligue|ligacao|ligacoes|chama|chamar|chamada|disca|discar|telefonar|telefone|celular|numero|contato|contatos|whatsapp|zap|zapzap)\b/,
+      tools: ['gerenciar_contatos', 'realizar_ligacao'],
+    },
+    {
+      pattern: /\b(comprar|compre|pedido|pedir|peca|ifood|mercado livre|mercadolivre|amazon|shopee|magalu|magazine|carrefour|delivery|entrega|pizza|hamburguer|lanche|sushi|acai|marmita|restaurante|carrinho|loja|app)\b/,
+      tools: ['acionar_compra_app', 'gerenciar_compras'],
+    },
+    {
+      pattern: /\b(agenda|evento|eventos|compromisso|compromissos|reuniao|consulta|calendario|marcar|agendar|lembrete|lembretes|lembrar|lembra)\b/,
+      tools: ['consultar_agenda', 'gerenciar_eventos', 'criar_lembrete', 'listar_lembretes'],
+    },
+    {
+      pattern: /\b(despertador|despertadores|alarme|alarmes|acordar|despertar)\b/,
+      tools: ['gerenciar_despertador'],
+    },
+    {
+      pattern: /\b(cronometro|timer|temporizador|contagem|minuto|minutos|segundo|segundos)\b/,
+      tools: ['gerenciar_cronometro'],
+    },
+    {
+      pattern: /\b(tarefa|tarefas|afazer|afazeres|concluir|concluida|feito|feita|checklist|pendente|pendentes)\b/,
+      tools: ['gerenciar_tarefas'],
+    },
+    {
+      pattern: /\b(compra|compras|mercado|supermercado|lista|comprar|item|itens|leite|pao|arroz|feijao|cafe|acucar)\b/,
+      tools: ['gerenciar_compras'],
+    },
+    {
+      pattern: /\b(conta|contas|boleto|boletos|pagar|pagamento|vencimento|fatura|agua|luz|internet|aluguel|reais)\b/,
+      tools: ['gerenciar_contas'],
+    },
+    {
+      pattern: /\b(ligar|desligar|acender|apagar|luz|luzes|lampada|ar|condicionado|ventilador|tv|televisao|tomada|porta|fechadura|destrancar|abrir|trancar|casa|quarto|sala|cozinha)\b/,
+      tools: ['ligar_dispositivo', 'desligar_dispositivo', 'destrancar_fechadura'],
+    },
+    {
+      pattern: /\b(memoria|lembra|lembrar|esquecer|salvar|guarda|guardar|meu nome|eu gosto|eu moro|prefiro|preferencia|compactar|bloco|historico|conversamos|falamos)\b/,
+      tools: ['salvar_memoria', 'buscar_memoria', 'expandir_memoria', 'compactar_memoria'],
+    },
+    {
+      pattern: /\b(pesquisa|pesquisar|busca|buscar|procura|procurar|google|internet|noticia|noticias|cotacao|dolar|bitcoin|preco|quem e|o que e|quando foi|placar|jogo|resultado|horas|horario|data|que dia)\b/,
+      tools: ['buscar_na_web', 'consultar_data_hora'],
+    },
+  ];
+
+  for (const bucket of buckets) {
+    if (bucket.pattern.test(norm)) {
+      for (const name of bucket.tools) {
+        selectedNames.add(name);
+      }
+    }
+  }
+
+  if (selectedNames.size === 0) return [];
+  return allTools.filter((t) => selectedNames.has(t.function.name));
+}
+
 export class AgentEngine {
   private readonly llmOrchestrator: FallbackOrchestrator<LLMProvider>;
   private readonly registry: ToolRegistry;
@@ -56,7 +141,7 @@ export class AgentEngine {
     const messages: ChatMessage[] = [];
     if (!history.some((m) => m.role === 'system')) {
       const activePrompt = this.systemPrompt === EVA_SYSTEM_PROMPT
-        ? getEvaSystemPrompt()
+        ? getEvaSystemPrompt(userInput)
         : `${this.systemPrompt}\n\n${getDynamicTemporalContext()}`;
       messages.push({ role: 'system', content: activePrompt });
     }
@@ -106,6 +191,14 @@ export class AgentEngine {
       });
     }
 
+    // Se o usuário enviou uma fala longa/complexa (Modo Escuta Longa ou discurso), permite resposta proporcionalmente completa
+    if (options.longSpeechContext) {
+      messages.push({
+        role: 'system',
+        content: `[CONTEXTO DE FALA LONGA / DISCURSO]: O usuário compartilhou um pensamento mais longo ou complexo. Responda de forma natural, clara e proporcional à profundidade do que foi dito (pode usar mais de 2 frases se necessário), mantendo estilo conversacional fluido para voz em português do Brasil.`,
+      });
+    }
+
     // Se houve interrupção da fala anterior (Barge-In), injeta contexto para refatoração a partir da segunda fala
     if (options.interruptedFrom) {
       const prevPartial = options.interruptedFrom.partialResponse?.trim() || '(fala anterior interrompida)';
@@ -131,7 +224,13 @@ DIRETRIZES DE REFATORAÇÃO:
           interactionId,
           timestamp: new Date(),
           providerUsed: { llm: this.llmOrchestrator.getPrimary().name },
-          costs: { llmUSD: 0, sttUSD: 0, ttsUSD: 0, totalUSD: 0 },
+          fallbackTriggered: false,
+          costs: {
+            llm: { inputTokens: 0, outputTokens: 0, costUSD: 0 },
+            stt: { durationSeconds: 0, costUSD: 0 },
+            tts: { characterCount: 0, costUSD: 0 },
+            totalCostUSD: 0,
+          },
           latency: { llmMs: 0, totalMs: 0 },
         },
         messages,
@@ -144,11 +243,13 @@ DIRETRIZES DE REFATORAÇÃO:
       turns++;
       notify({ type: 'thinking', message: `Iniciando raciocínio turno ${turns}` });
 
-      const tools = this.registry.getFunctionDefinitions();
+      const allTools = this.registry.getFunctionDefinitions();
+      const tools = selectToolsForPrompt(userInput, allTools);
 
       // Execução com orquestrador de contingência (Groq primário ➔ Gemini fallback)
       const sentenceAccumulator = options.onSentence
         ? new SentenceAccumulator({
+            minSentenceChars: 12,
             onFirstToken: () => {
               if (options.onToken) options.onToken('');
             },
@@ -160,8 +261,9 @@ DIRETRIZES DE REFATORAÇÃO:
         : null;
 
       const orchestratorResult = await this.llmOrchestrator.execute(
-        (provider) =>
-          provider.generate(messages, {
+        (provider) => {
+          sentenceAccumulator?.reset();
+          return provider.generate(messages, {
             tools: tools.length > 0 ? tools : undefined,
             temperature: options.temperature ?? 0.6,
             signal: options.abortSignal,
@@ -170,11 +272,10 @@ DIRETRIZES DE REFATORAÇÃO:
               if (options.onToken) options.onToken(token);
               sentenceAccumulator?.push(token);
             },
-          }),
+          });
+        },
         'AgentLoop_Inference'
       );
-
-      sentenceAccumulator?.end();
 
       lastProviderUsed = orchestratorResult.providerUsed;
       if (orchestratorResult.fallbackTriggered) {
@@ -187,6 +288,7 @@ DIRETRIZES DE REFATORAÇÃO:
 
       // Se o LLM não solicitou ferramentas, chegamos à resposta final falada
       if (!llmResult.toolCalls || llmResult.toolCalls.length === 0) {
+        sentenceAccumulator?.end();
         const rawContent = llmResult.content || 'Não consegui processar sua solicitação no momento.';
         textResponse = cleanVoiceResponse(rawContent);
         messages.push({ role: 'assistant', content: textResponse });

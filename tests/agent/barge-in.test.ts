@@ -23,6 +23,8 @@ describe('Barge-In & Conversational Interruption ("eva:")', () => {
       expect(hasEvaWakeWord('vou levar o casaco')).toBe(false);
       expect(hasEvaWakeWord('evasão fiscal')).toBe(false);
       expect(hasEvaWakeWord('relevante')).toBe(false);
+      expect(hasEvaWakeWord('Evo Morales deu entrevista')).toBe(false);
+      expect(hasEvaWakeWord('A Eva é muito interessante.')).toBe(false);
       expect(hasEvaWakeWord('')).toBe(false);
     });
 

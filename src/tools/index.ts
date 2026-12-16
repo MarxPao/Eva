@@ -4,15 +4,53 @@ import { criarLembreteTool } from './low-risk/criar-lembrete';
 import { consultarAgendaTool } from './low-risk/consultar-agenda';
 import { buscarWebTool } from './low-risk/buscar-web';
 import { consultarDataHoraTool } from './low-risk/consultar-data-hora';
+import { tocarYoutubeTool, buscarYoutubeTool, controlarMidiaTool } from './low-risk/youtube-media';
+import {
+  salvarMemoriaTool,
+  listarLembretesTool,
+  buscarMemoriaTool,
+  expandirMemoriaTool,
+  compactarMemoriaTool,
+} from './low-risk/memoria';
+import {
+  gerenciarEventosTool,
+  gerenciarDespertadorTool,
+  gerenciarCronometroTool,
+  gerenciarTarefasTool,
+  gerenciarComprasTool,
+  gerenciarContasTool,
+} from './low-risk/organizacao';
 import { destrancarFechaduraTool } from './sensitive/destrancar-fechadura';
 import { ligarDispositivoTool, desligarDispositivoTool } from './sensitive/dispositivos';
+import {
+  gerenciarContatosTool,
+  realizarLigacaoTool,
+  acionarCompraAppTool,
+} from './sensitive/ligacoes-compras';
 
 export const ALL_TOOLS = [
   consultarClimaTool,
   criarLembreteTool,
   consultarAgendaTool,
+  gerenciarEventosTool,
+  gerenciarDespertadorTool,
+  gerenciarCronometroTool,
+  gerenciarTarefasTool,
+  gerenciarComprasTool,
+  gerenciarContasTool,
+  gerenciarContatosTool,
+  realizarLigacaoTool,
+  acionarCompraAppTool,
   buscarWebTool,
   consultarDataHoraTool,
+  tocarYoutubeTool,
+  buscarYoutubeTool,
+  controlarMidiaTool,
+  salvarMemoriaTool,
+  listarLembretesTool,
+  buscarMemoriaTool,
+  expandirMemoriaTool,
+  compactarMemoriaTool,
   destrancarFechaduraTool,
   ligarDispositivoTool,
   desligarDispositivoTool,
@@ -28,9 +66,26 @@ export {
   consultarClimaTool,
   criarLembreteTool,
   consultarAgendaTool,
+  gerenciarEventosTool,
+  gerenciarDespertadorTool,
+  gerenciarCronometroTool,
+  gerenciarTarefasTool,
+  gerenciarComprasTool,
+  gerenciarContasTool,
   buscarWebTool,
   consultarDataHoraTool,
+  tocarYoutubeTool,
+  buscarYoutubeTool,
+  controlarMidiaTool,
+  salvarMemoriaTool,
+  listarLembretesTool,
+  buscarMemoriaTool,
+  expandirMemoriaTool,
+  compactarMemoriaTool,
   destrancarFechaduraTool,
   ligarDispositivoTool,
   desligarDispositivoTool,
+  gerenciarContatosTool,
+  realizarLigacaoTool,
+  acionarCompraAppTool,
 };

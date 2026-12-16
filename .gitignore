@@ -25,3 +25,6 @@ Thumbs.db
 *.bin
 *.elf
 *.hex
+
+# Dados persistentes locais (memória, lembretes)
+data/

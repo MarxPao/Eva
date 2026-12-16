@@ -32,22 +32,26 @@ Basta abrir o arquivo [index.html](file:///c:/Users/rafae/Documents/antigravity/
 
 ---
 
-## 2. Firmware ESP32-S3 (`eva_arduino.ino`)
+## 2. Firmware ESP32 (`eva_arduino.ino`)
 
 ### Placa e Componentes:
-- **Placa alvo:** ESP32-S3 DevKit
-- **Microfone:** 1x MEMS I2S (MS3625, INMP441, ICS-43434)
+- **Placa alvo:** ESP32 DevKit (`ESP32-D0WD-V3` / `ESP32 Dev Module`)
+- **Microfone:** 1x MEMS I2S (MS3625, INMP441, ICS-43434) — `I2S_NUM_0` (RX 16kHz)
+- **Amplificador:** 1x MAX98357A I2S — `I2S_NUM_1` (TX 24kHz mono)
 - **Pinagem Padrão:**
 
-| Pino Microfone | Pino ESP32-S3 | Função |
-| :--- | :--- | :--- |
-| **SD / DOUT** | GPIO 13 | Serial Data |
-| **WS / LRCLK** | GPIO 1 | Word Select |
-| **SCK / BCLK** | GPIO 2 | Serial Clock |
-| **L/R** | GND | Seleciona canal esquerdo |
-| **VDD** | 3.3V | Alimentação |
-| **GND** | GND | Terra |
-| **LED Onboard** | GPIO 48 | Indicador de áudio/threshold |
+| Módulo | Pino | Pino ESP32 | Função |
+| :--- | :--- | :--- | :--- |
+| **Microfone I2S** | **SD / DOUT** | `GPIO 32` (`D32`) | Serial Data |
+| **Microfone I2S** | **WS / LRCLK** | `GPIO 25` (`25`) | Word Select |
+| **Microfone I2S** | **SCK / BCLK** | `GPIO 14` (`D14`) | Serial Clock |
+| **Microfone I2S** | **L/R** | `GND` | Seleciona canal esquerdo |
+| **Microfone I2S** | **VDD / GND** | `3.3V` / `GND` | Alimentação |
+| **MAX98357A** | **DIN** | `GPIO 33` (`D33`) | Audio Data In |
+| **MAX98357A** | **BCLK** | `GPIO 26` (`D26`) | Bit Clock |
+| **MAX98357A** | **LRC** | `GPIO 27` (`D27`) | Left/Right Clock |
+| **MAX98357A** | **VIN / GND** | `5V` (ou `3.3V`) / `GND` | Alimentação |
+| **LED Onboard** | **LED** | `GPIO 2` | Indicador de gravação |
 
 ### Dependências na Arduino IDE:
 1. Instale o pacote de placas **esp32** da Espressif.

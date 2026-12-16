@@ -1,13 +1,20 @@
 /*
  * ============================================================================
- * EVA — Firmware ESP32-S3 (Streaming de Áudio, VAD & Ciclo de Voz Whisper)
+ * EVA — Firmware ESP32 (Streaming de Áudio, VAD, Whisper & MAX98357A)
  * ============================================================================
- * Pinos do Microfone I2S:
- *   - SD  (Serial Data):  GPIO 13
- *   - WS  (Word Select):  GPIO 1
- *   - SCK (Serial Clock): GPIO 2
+ * Pinos do Microfone I2S (RX - I2S_NUM_0):
+ *   - SD  (Serial Data):  GPIO 32
+ *   - WS  (Word Select):  GPIO 25
+ *   - SCK (Serial Clock): GPIO 14
  *   - L/R:                GND (Canal Esquerdo / Left)
  *   - VDD:                3.3V
+ *   - GND:                GND
+ *
+ * Pinos do Amplificador MAX98357A (TX - I2S_NUM_1):
+ *   - DIN  (Data In):     GPIO 33
+ *   - BCLK (Bit Clock):   GPIO 26
+ *   - LRC  (LR Clock):    GPIO 27
+ *   - VIN:                5V (ou 3.3V)
  *   - GND:                GND
  * ============================================================================
  */
@@ -15,30 +22,47 @@
 #include <WiFi.h>
 #include <HTTPClient.h>
 #include <WebSocketsServer.h>
-#include "driver/i2s.h"
+#include <ESP_I2S.h>
 #include <math.h>
 
 // Configurações de Rede
-const char* WIFI_SSID = "Julimara";
-const char* WIFI_PASS = "julimara13";
-const char* SERVER_VOICE_URL = "http://192.168.100.38:8080/api/pipeline/voice";
+const char* WIFI_SSID = "CLSMA";
+const char* WIFI_PASS = "girassol";
+const char* SERVER_VOICE_URL = "http://192.168.2.104:8080/api/pipeline/voice";
 
-// Pinos
-#define I2S_SD_PIN   13
-#define I2S_WS_PIN   1
-#define I2S_SCK_PIN  2
-#define LED_PIN      48
+// Pinos Microfone I2S (RX)
+#define I2S_SD_PIN        32
+#define I2S_WS_PIN        25
+#define I2S_SCK_PIN       14
+
+// Pinos Amplificador MAX98357A (TX)
+#define I2S_SPK_DIN_PIN   33
+#define I2S_SPK_BCLK_PIN  26
+#define I2S_SPK_LRC_PIN   27
+
+#if CONFIG_IDF_TARGET_ESP32S3
+  #define LED_PIN         48
+#else
+  #define LED_PIN         2
+#endif
 
 #define I2S_SAMPLE_RATE     16000
+#define I2S_SPK_SAMPLE_RATE 24000 // Taxa nativa do Edge-TTS (sem resampling)
 #define BUFFER_PAIRS        256 // 256 pares (512 samples) = 16ms por leitura
 
-// Gravação de voz: até 3.5 segundos a 16kHz 16-bit mono
-#define MAX_RECORD_SECONDS  3.5f
-#define MAX_RECORD_SAMPLES  (int)(16000 * MAX_RECORD_SECONDS) // 56.000 amostras
+// Gravação de voz (fallback HTTP): 3.5s no S3, 2.0s no ESP32 clássico (sem PSRAM)
+#if CONFIG_IDF_TARGET_ESP32S3
+  #define MAX_RECORD_SECONDS  3.5f
+#else
+  #define MAX_RECORD_SECONDS  2.0f
+#endif
+#define MAX_RECORD_SAMPLES  (int)(16000 * MAX_RECORD_SECONDS)
 #define WAV_HEADER_SIZE     44
-#define MAX_RECORD_BYTES    (WAV_HEADER_SIZE + MAX_RECORD_SAMPLES * 2) // 112.044 bytes
+#define MAX_RECORD_BYTES    (WAV_HEADER_SIZE + MAX_RECORD_SAMPLES * 2)
 
 WebSocketsServer webSocket = WebSocketsServer(80);
+I2SClass i2sMic(I2S_NUM_0);
+I2SClass i2sSpk(I2S_NUM_1);
 int32_t audioBuffer[BUFFER_PAIRS * 2]; // Captura Stereo (Left mic)
 uint8_t* wavBuffer = nullptr;
 uint32_t recordedSamples = 0;
@@ -79,8 +103,13 @@ static int16_t linPreroll[PREROLL_SAMPLES];
 
 unsigned long speakerMuteUntil = 0;
 
-#define LOG_PRINTLN(x) do { Serial.println(x); Serial0.println(x); } while(0)
-#define LOG_PRINTF(...) do { Serial.printf(__VA_ARGS__); Serial0.printf(__VA_ARGS__); } while(0)
+#if CONFIG_IDF_TARGET_ESP32S3
+  #define LOG_PRINTLN(x) do { Serial.println(x); Serial0.println(x); } while(0)
+  #define LOG_PRINTF(...) do { Serial.printf(__VA_ARGS__); Serial0.printf(__VA_ARGS__); } while(0)
+#else
+  #define LOG_PRINTLN(x) Serial.println(x)
+  #define LOG_PRINTF(...) Serial.printf(__VA_ARGS__)
+#endif
 
 void fillWavHeader(uint8_t* header, uint32_t pcmDataBytes) {
   uint32_t totalDataLen = pcmDataBytes;
@@ -159,46 +188,40 @@ void sendVoiceToBackend(unsigned long t0_cutoff = 0) {
     LOG_PRINTF("[EVA] ⚠️ Erro HTTP ao enviar voz: %d (%s)\n", httpCode, http.errorToString(httpCode).c_str());
   }
   http.end();
+}
 
-  // Limpa o DMA buffer do I2S para não processar eco antigo
-  i2s_zero_dma_buffer(I2S_NUM_0);
+void clearSpeakerBuffer() {
+  static const uint8_t silence[512] = {0};
+  i2sSpk.write(silence, sizeof(silence));
 }
 
 void i2sMicInit() {
-  i2s_config_t i2s_config = {
-    .mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_RX),
-    .sample_rate = I2S_SAMPLE_RATE,
-    .bits_per_sample = I2S_BITS_PER_SAMPLE_32BIT,
-    .channel_format = I2S_CHANNEL_FMT_RIGHT_LEFT,
-    .communication_format = I2S_COMM_FORMAT_STAND_I2S,
-    .intr_alloc_flags = ESP_INTR_FLAG_LEVEL1,
-    .dma_buf_count = 4,
-    .dma_buf_len = 256,
-    .use_apll = false,
-    .tx_desc_auto_clear = false,
-    .fixed_mclk = 0
-  };
-
-  i2s_pin_config_t pin_config = {
-    .bck_io_num = I2S_SCK_PIN,
-    .ws_io_num = I2S_WS_PIN,
-    .data_out_num = I2S_PIN_NO_CHANGE,
-    .data_in_num = I2S_SD_PIN
-  };
-
-  esp_err_t err = i2s_driver_install(I2S_NUM_0, &i2s_config, 0, NULL);
-  if (err != ESP_OK) {
-    LOG_PRINTF("[I2S] ERRO na instalação do driver: 0x%04x\n", err);
+  i2sMic.setPins(I2S_SCK_PIN, I2S_WS_PIN, -1, I2S_SD_PIN);
+  if (!i2sMic.begin(I2S_MODE_STD, I2S_SAMPLE_RATE, I2S_DATA_BIT_WIDTH_32BIT, I2S_SLOT_MODE_STEREO)) {
+    LOG_PRINTF("[I2S] ERRO na inicialização do microfone (err=%d)\n", i2sMic.lastError());
     return;
   }
-
-  err = i2s_set_pin(I2S_NUM_0, &pin_config);
-  if (err != ESP_OK) {
-    LOG_PRINTF("[I2S] ERRO ao atribuir pinos: 0x%04x\n", err);
-    return;
-  }
-
   LOG_PRINTLN("[I2S] Microfone inicializado com captura estéreo.");
+}
+
+void i2sSpeakerInit() {
+  i2sSpk.setPins(I2S_SPK_BCLK_PIN, I2S_SPK_LRC_PIN, I2S_SPK_DIN_PIN, -1);
+  if (!i2sSpk.begin(I2S_MODE_STD, I2S_SPK_SAMPLE_RATE, I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_MONO, I2S_STD_SLOT_LEFT)) {
+    LOG_PRINTF("[I2S SPK] ERRO na inicialização do MAX98357A (err=%d)\n", i2sSpk.lastError());
+    return;
+  }
+  // Bipe curto de boot (440Hz, 200ms) para validar MAX98357A
+  int16_t beep[480];
+  for (int i = 0; i < 480; i++) {
+    beep[i] = (int16_t)(sin(2.0 * PI * 440.0 * i / (float)I2S_SPK_SAMPLE_RATE) * 8000.0);
+  }
+  size_t bw = 0;
+  for (int k = 0; k < 10; k++) {
+    bw += i2sSpk.write((const uint8_t*)beep, sizeof(beep));
+  }
+  clearSpeakerBuffer();
+  LOG_PRINTF("[I2S SPK] MAX98357A inicializado (24kHz 16-bit mono) | Bipe boot: %u bytes (err=%d)\n",
+             (unsigned)bw, i2sSpk.lastError());
 }
 
 void webSocketEvent(uint8_t num, WStype_t type, uint8_t* payload, size_t length) {
@@ -216,6 +239,7 @@ void webSocketEvent(uint8_t num, WStype_t type, uint8_t* payload, size_t length)
       String msg = String((char*)payload);
       if (msg.indexOf("\"interrupt\"") >= 0) {
         speakerMuteUntil = 0;
+        clearSpeakerBuffer();
         LOG_PRINTLN("[BARGE-IN] ⚡ Interrupção de fala recebida! VAD reativado imediatamente.");
       } else if (msg.indexOf("\"cmd\":\"speaker\"") >= 0 || msg.indexOf("\"speaker\"") >= 0) {
         if (msg.indexOf("true") >= 0) {
@@ -229,7 +253,17 @@ void webSocketEvent(uint8_t num, WStype_t type, uint8_t* payload, size_t length)
           LOG_PRINTF("[AEC] 🔊 Alto-falante ativo. Janela de áudio: %lu ms.\n", dur);
         } else {
           speakerMuteUntil = 0;
+          clearSpeakerBuffer();
           LOG_PRINTLN("[AEC] 🔈 Alto-falante finalizado. VAD pronto.");
+        }
+      }
+      break;
+    }
+    case WStype_BIN: {
+      if (length > 0) {
+        size_t bw = i2sSpk.write(payload, length);
+        if (bw == 0) {
+          LOG_PRINTF("[I2S SPK] ⚠️ write(len=%u) retornou 0 (err=%d)\n", (unsigned)length, i2sSpk.lastError());
         }
       }
       break;
@@ -241,11 +275,13 @@ void webSocketEvent(uint8_t num, WStype_t type, uint8_t* payload, size_t length)
 
 void setup() {
   Serial.begin(115200);
+#if CONFIG_IDF_TARGET_ESP32S3
   Serial0.begin(115200);
+#endif
   delay(1000);
 
   LOG_PRINTLN("\n==================================");
-  LOG_PRINTLN("    EVA — ESP32-S3 VOICE ENGINE   ");
+  LOG_PRINTLN("     EVA — ESP32 VOICE ENGINE     ");
   LOG_PRINTLN("==================================");
 
   pinMode(LED_PIN, OUTPUT);
@@ -254,12 +290,14 @@ void setup() {
   // Aloca buffer de áudio WAV para gravação
   wavBuffer = (uint8_t*)malloc(MAX_RECORD_BYTES);
   if (wavBuffer != nullptr) {
-    LOG_PRINTF("[MEM] Buffer de voz alocado: %d bytes (%.1f KB)\n", MAX_RECORD_BYTES, MAX_RECORD_BYTES / 1024.0);
+    LOG_PRINTF("[MEM] Buffer de voz alocado: %d bytes (%.1f KB) | Heap livre: %u\n",
+               MAX_RECORD_BYTES, MAX_RECORD_BYTES / 1024.0, ESP.getFreeHeap());
   } else {
     LOG_PRINTLN("[MEM] ERRO CRÍTICO ao alocar buffer de voz!");
   }
 
   i2sMicInit();
+  i2sSpeakerInit();
 
   LOG_PRINTF("[WiFi] Conectando a: %s\n", WIFI_SSID);
   WiFi.mode(WIFI_STA);
@@ -288,10 +326,9 @@ void setup() {
 void loop() {
   webSocket.loop();
 
-  size_t bytesRead = 0;
-  esp_err_t res = i2s_read(I2S_NUM_0, audioBuffer, sizeof(audioBuffer), &bytesRead, portMAX_DELAY);
+  size_t bytesRead = i2sMic.readBytes((char*)audioBuffer, sizeof(audioBuffer));
 
-  if (res == ESP_OK && bytesRead > 0) {
+  if (bytesRead > 0) {
     size_t pairs = (bytesRead / sizeof(int32_t)) / 2;
     double sumL = 0, sumR = 0;
     int nonZero = 0;
@@ -334,7 +371,7 @@ void loop() {
     // Suporte a Barge-In (Interrupção de Fala):
     // A captação VAD permanece ativa para que o usuário possa interromper com 'eva:'.
     // O backend descarta automaticamente qualquer eco que não contenha a palavra 'eva'.
-    if (wavBuffer != nullptr) {
+    {
       if (false) {
         // Reservado para mute manual estrito
       } else {
@@ -361,10 +398,10 @@ void loop() {
               webSocket.broadcastTXT("{\"type\":\"hw_status\",\"state\":\"recording\"}");
 
               // Copia o pré-roll para não perder o início da primeira palavra
-              int16_t* pcm16 = (int16_t*)(wavBuffer + WAV_HEADER_SIZE);
+              int16_t* pcm16 = wavBuffer ? (int16_t*)(wavBuffer + WAV_HEADER_SIZE) : nullptr;
               for (int i = 0; i < PREROLL_SAMPLES; i++) {
                 int16_t sample = prerollBuffer[(prerollHead + i) % PREROLL_SAMPLES];
-                pcm16[i] = sample;
+                if (pcm16) pcm16[i] = sample;
                 linPreroll[i] = sample;
               }
               recordedSamples = PREROLL_SAMPLES;
@@ -381,7 +418,7 @@ void loop() {
         }
 
         if (micState == STATE_RECORDING) {
-          int16_t* pcm16 = (int16_t*)(wavBuffer + WAV_HEADER_SIZE);
+          int16_t* pcm16 = wavBuffer ? (int16_t*)(wavBuffer + WAV_HEADER_SIZE) : nullptr;
           for (size_t i = 0; i < pairs; i++) {
             int32_t val = audioBuffer[i * 2] >> 13; // Ganho ideal para Whisper
             if (val > 32767) val = 32767;
@@ -389,7 +426,8 @@ void loop() {
             int16_t sample = (int16_t)val;
 
             if (recordedSamples < MAX_RECORD_SAMPLES) {
-              pcm16[recordedSamples++] = sample;
+              if (pcm16) pcm16[recordedSamples] = sample;
+              recordedSamples++;
             }
 
             streamChunkBuffer[streamChunkIndex++] = sample;
@@ -465,11 +503,17 @@ void loop() {
               voiceDetectFrames = 0;
               silenceFrames = 0;
               speechFramesCount = 0;
-            } else {
+            } else if (wavBuffer != nullptr) {
               // Fallback HTTP POST caso nenhum cliente WebSocket esteja conectado
               webSocket.broadcastTXT("{\"type\":\"hw_status\",\"state\":\"sending\"}");
               sendVoiceToBackend(t0_cutoff);
               lastPostTime = millis();
+              micState = STATE_IDLE;
+              voiceDetectFrames = 0;
+              silenceFrames = 0;
+              speechFramesCount = 0;
+              streamChunkIndex = 0;
+            } else {
               micState = STATE_IDLE;
               voiceDetectFrames = 0;
               silenceFrames = 0;

@@ -34,6 +34,7 @@ export interface AgentRunOptions {
   temperature?: number;
   abortSignal?: AbortSignal;
   interruptedFrom?: InterruptedContext;
+  longSpeechContext?: boolean;
   onStep?: (event: AgentStepEvent) => void;
   onToken?: (token: string) => void;
   onSentence?: (sentence: string, index: number) => void;

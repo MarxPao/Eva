@@ -17,8 +17,15 @@ export interface ActiveInteractionState {
  */
 export function hasEvaWakeWord(text: string): boolean {
   if (!text || typeof text !== 'string') return false;
-  // Match 'eva' ou 'éva' como palavra isolada (delimitada por pontuação ou início/fim de linha)
-  return /(?:^|[^\p{L}\p{N}])(?:eva|éva)(?:$|[^\p{L}\p{N}])/iu.test(text);
+  const wakeRegex = /(?:^|[^\p{L}\p{N}])(?:eva|éva|êva|heva|eeva|evah|e\.v\.a\.?)(?:$|[^\p{L}\p{N}])/iu;
+  if (!wakeRegex.test(text)) return false;
+  // Ignora menções em 3ª pessoa ("A Eva é muito interessante", "da Eva...") quando não há vocativo direto
+  const thirdPersonOnly =
+    /(?:^|[^\p{L}\p{N}])(?:a|da|na|pela|sobre\s+a|com\s+a)\s+(?:eva|éva|êva)\s+(?:é|era|foi|está|estava|tem|vai|faz|disse|falou|parece|fica|ficou)(?:$|[^\p{L}\p{N}])/iu;
+  const directVocative =
+    /(?:^|[^\p{L}\p{N}])(?:(?:oi|ol[áa]|ei|fala|al[ôo]|hey|para)\s*[,!]?\s*)?(?:eva|éva|êva|heva|eeva|evah|e\.v\.a\.?)(?:\s*[:,!?]|\s*$)/iu;
+  if (thirdPersonOnly.test(text) && !directVocative.test(text)) return false;
+  return true;
 }
 
 /**
@@ -26,5 +33,7 @@ export function hasEvaWakeWord(text: string): boolean {
  */
 export function cleanEvaPrefix(text: string): string {
   if (!text || typeof text !== 'string') return '';
-  return text.replace(/^(?:eva|éva)\s*[:,\-!.]?\s*/iu, '').trim();
+  return text
+    .replace(/^(?:(?:oi|ol[áa]|ei|fala|al[ôo]|hey)\s+)?(?:eva|éva|êva|heva|eeva|evah)\s*[:,\-!.]?\s*/iu, '')
+    .trim();
 }

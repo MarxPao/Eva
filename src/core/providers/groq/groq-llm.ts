@@ -25,9 +25,9 @@ export class GroqLLMProvider implements LLMProvider {
       throw new Error('GroqLLMProvider requer uma chave API válida (apiKey).');
     }
     this.apiKey = options.apiKey;
-    this.model = options.model || 'qwen/qwen3.8-27b';
+    this.model = options.model || 'openai/gpt-oss-120b';
     this.baseUrl = (options.baseUrl || 'https://api.groq.com/openai/v1').replace(/\/+$/, '');
-    this.defaultMaxTokens = options.defaultMaxTokens ?? 500;
+    this.defaultMaxTokens = options.defaultMaxTokens ?? 350;
   }
 
   public async generate(
@@ -49,6 +49,12 @@ export class GroqLLMProvider implements LLMProvider {
       // Limita tokens máximos por padrão para evitar estouro de OTPM no free tier do Groq
       max_tokens: options.maxTokens ?? this.defaultMaxTokens,
     };
+
+    if (this.model.startsWith('openai/gpt-oss')) {
+      payload.reasoning_effort = 'low';
+    } else if (this.model.startsWith('qwen/qwen3')) {
+      payload.reasoning_effort = 'none';
+    }
 
     if (options.tools && options.tools.length > 0) {
       payload.tools = options.tools;

@@ -1,5 +1,6 @@
 import { MsEdgeTTS, OUTPUT_FORMAT } from 'msedge-tts';
 import { TTSProvider, TTSOptions, TTSResult } from '../types';
+import { normalizeForSpeech, escapeSsml } from './speech-normalizer';
 
 export interface EdgeTTSProviderOptions {
   voice?: string;
@@ -12,7 +13,7 @@ export class EdgeTTSProvider implements TTSProvider {
   private readonly outputFormat: any;
   private ttsInstance: MsEdgeTTS | null = null;
   private initPromise: Promise<MsEdgeTTS> | null = null;
-  private queueTail: Promise<any> = Promise.resolve();
+  private lastHealthyAt = 0;
 
   constructor(options: EdgeTTSProviderOptions = {}) {
     this.voice = options.voice || 'pt-BR-FranciscaNeural';
@@ -20,30 +21,60 @@ export class EdgeTTSProvider implements TTSProvider {
   }
 
   private async ensureInitialized(): Promise<MsEdgeTTS> {
+    if (this.ttsInstance) {
+      const ws = (this.ttsInstance as any)._ws;
+      if (!ws || ws.readyState !== 1) {
+        this.initPromise = null;
+        this.ttsInstance = null;
+      }
+    }
     if (!this.initPromise) {
       this.initPromise = (async () => {
-        const instance = new MsEdgeTTS();
+        const instance = new MsEdgeTTS({
+          connectionTimeoutMs: 2500,
+          synthesisTimeoutMs: 3500,
+        } as any);
         await instance.setMetadata(this.voice, this.outputFormat);
         this.ttsInstance = instance;
+        this.lastHealthyAt = Date.now();
         return instance;
-      })();
+      })().catch((err) => {
+        this.initPromise = null;
+        this.ttsInstance = null;
+        throw err;
+      });
     }
     return this.initPromise;
   }
 
-  public async synthesize(text: string, _options: TTSOptions = {}): Promise<TTSResult> {
+  public async synthesize(text: string, options: TTSOptions = {}): Promise<TTSResult> {
     const startTime = Date.now();
+    const spokenText = normalizeForSpeech(text);
+    if (!spokenText) {
+      return {
+        audioBuffer: Buffer.alloc(0),
+        characterCount: 0,
+        provider: this.name,
+        latencyMs: Date.now() - startTime,
+      };
+    }
+    const ssmlSafeText = escapeSsml(spokenText);
 
-    const executeSynthesis = async (): Promise<TTSResult> => {
+    const executeSynthesis = async (onChunk?: (c: Buffer) => void): Promise<TTSResult> => {
       const tts = await this.ensureInitialized();
-      const streamResult = tts.toStream(text);
+      const streamResult = tts.toStream(ssmlSafeText);
       const chunks: Buffer[] = [];
 
       await new Promise<void>((resolve, reject) => {
         streamResult.audioStream.on('data', (chunk: Buffer) => {
+          this.lastHealthyAt = Date.now();
           chunks.push(chunk);
+          if (onChunk) {
+            try { onChunk(chunk); } catch {}
+          }
         });
         streamResult.audioStream.on('end', () => {
+          this.lastHealthyAt = Date.now();
           resolve();
         });
         streamResult.audioStream.on('error', (err: any) => {
@@ -56,22 +87,43 @@ export class EdgeTTSProvider implements TTSProvider {
 
       return {
         audioBuffer,
-        characterCount: text.length,
+        characterCount: spokenText.length,
         provider: this.name,
         latencyMs,
       };
     };
 
-    const currentTask = this.queueTail.then(executeSynthesis, executeSynthesis);
-    this.queueTail = currentTask.catch(() => {});
-    return currentTask;
+    try {
+      return await executeSynthesis(options.onChunk);
+    } catch {
+      this.initPromise = null;
+      this.ttsInstance = null;
+      // Na nova tentativa não re-emite pedaços (evita áudio duplicado)
+      return await executeSynthesis();
+    }
   }
 
   private keepAliveTimer: any = null;
 
   /**
+   * Se a conexão ficou ociosa (o Edge esfria o socket e a 1ª síntese fica ~650ms mais lenta),
+   * abre uma conexão nova em segundo plano. Chamar quando o usuário começa a falar,
+   * em paralelo com o STT, para que a resposta encontre o socket quente.
+   */
+  public refreshIfIdle(idleMs = 8000): void {
+    if (Date.now() - this.lastHealthyAt < idleMs) return;
+    const old = this.ttsInstance as any;
+    this.ttsInstance = null;
+    this.initPromise = null;
+    this.lastHealthyAt = Date.now();
+    this.ensureInitialized()
+      .then(() => { try { old?.close?.(); } catch {} })
+      .catch(() => {});
+  }
+
+  /**
    * Pré-aquece a conexão WebSocket e o handshake TLS com os servidores Edge-TTS.
-   * Garante que a primeira interação do usuário encontre o socket pronto (0ms de handshake).
+   * Mantém o socket aquecido via ping a cada 15s para respostas em ~300-500ms.
    */
   public async prewarm(): Promise<number> {
     const start = Date.now();
@@ -85,12 +137,23 @@ export class EdgeTTSProvider implements TTSProvider {
     this.keepAliveTimer = setInterval(async () => {
       try {
         const tts = this.ttsInstance as any;
-        if (!tts || !tts._ws || tts._ws.readyState !== 1 /* OPEN */) {
-          this.initPromise = null;
-          await this.ensureInitialized();
+        const ws = tts?._ws;
+        if (ws && ws.readyState === 1 /* OPEN */) {
+          if (typeof ws.ping === 'function') {
+            ws.ping();
+            this.lastHealthyAt = Date.now();
+            return;
+          }
+          if (Date.now() - this.lastHealthyAt < 50000) {
+            return;
+          }
         }
+        try { tts?.close?.(); } catch {}
+        this.initPromise = null;
+        this.ttsInstance = null;
+        await this.ensureInitialized();
       } catch {}
-    }, 45000);
+    }, 15000);
   }
 
   public stopKeepAlive(): void {

@@ -22,7 +22,10 @@ export interface VoicePipelineOptions {
   trace?: PipelineTrace;
   abortSignal?: AbortSignal;
   interruptedFrom?: InterruptedContext;
+  longSpeechContext?: boolean;
   onSentenceAudio?: (audioChunk: Buffer, sentenceIndex: number) => void;
+  /** Pedaços MP3 da 1ª frase assim que chegam do TTS (antes da frase completa). */
+  onFirstSentenceAudioChunk?: (chunk: Buffer) => void;
   onToken?: (token: string) => void;
 }
 
@@ -149,9 +152,23 @@ export class VoicePipeline {
     const shouldSynthesize = options.synthesizeAudio ?? true;
     const sentenceAudioBuffers: Buffer[] = [];
     const sentencePromises: Promise<void>[] = [];
+    const readyBuffers = new Map<number, Buffer | null>();
+    let nextEmitIndex = 0;
     let firstSentenceAudioResolved = false;
     let totalTtsChars = 0;
     const ttsStartTime = Date.now();
+
+    const flushReadyAudio = () => {
+      if (options.abortSignal?.aborted) return;
+      while (readyBuffers.has(nextEmitIndex)) {
+        const buf = readyBuffers.get(nextEmitIndex);
+        readyBuffers.delete(nextEmitIndex);
+        const emitIdx = nextEmitIndex++;
+        if (buf && buf.length > 0 && options.onSentenceAudio) {
+          options.onSentenceAudio(buf, emitIdx);
+        }
+      }
+    };
 
     let hasMarkedT3 = false;
     const handleToken = (token: string) => {
@@ -175,7 +192,25 @@ export class VoicePipeline {
 
       totalTtsChars += sentence.length;
       const synthPromise = this.ttsOrchestrator
-        .execute((tts) => tts.synthesize(sentence), 'TTS_Sentence_Synthesis')
+        .execute(
+          (tts) =>
+            tts.synthesize(
+              sentence,
+              index === 0 && options.onFirstSentenceAudioChunk
+                ? {
+                    onChunk: (chunk: Buffer) => {
+                      if (options.abortSignal?.aborted) return;
+                      if (!firstSentenceAudioResolved) {
+                        firstSentenceAudioResolved = true;
+                        if (options.trace) options.trace.mark('t5');
+                      }
+                      options.onFirstSentenceAudioChunk!(chunk);
+                    },
+                  }
+                : undefined
+            ),
+          'TTS_Sentence_Synthesis'
+        )
         .then((ttsRes) => {
           if (options.abortSignal?.aborted) return;
           if (!firstSentenceAudioResolved) {
@@ -185,11 +220,12 @@ export class VoicePipeline {
             }
           }
           sentenceAudioBuffers[index] = ttsRes.result.audioBuffer;
-          if (options.onSentenceAudio) {
-            options.onSentenceAudio(ttsRes.result.audioBuffer, index);
-          }
+          readyBuffers.set(index, ttsRes.result.audioBuffer);
+          flushReadyAudio();
         })
         .catch((err) => {
+          readyBuffers.set(index, null);
+          flushReadyAudio();
           if (!options.abortSignal?.aborted) {
             console.error(`[TTS Pipeline Error] Falha na síntese da frase ${index}:`, err);
           }

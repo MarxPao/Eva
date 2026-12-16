@@ -68,6 +68,8 @@ export interface STTProvider {
 }
 
 export interface TTSOptions {
+  /** Recebe cada pedaço de áudio assim que chega do provedor (streaming). */
+  onChunk?: (chunk: Buffer) => void;
   voice?: string;
   rate?: string;
   pitch?: string;

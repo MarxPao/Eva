@@ -1,63 +1,38 @@
 /*
  * ============================================================================
- * EVA — TESTE DIAGNÓSTICO DE MICROFONE I2S (ESP32-S3)
+ * EVA — TESTE DIAGNÓSTICO DE MICROFONE I2S (ESP32)
  * ============================================================================
- * Placa: ESP32-S3 DevKit
+ * Placa: ESP32 DevKit (ESP-WROOM-32) / ESP32-S3
  * Microfone: MEMS I2S (MS3625 / INMP441 / ICS-43434)
- * 
- * Funciona independente de "USB CDC On Boot" estar ativado ou desativado,
- * pois transmite tanto para Serial (USB nativo) quanto Serial0 (UART CH343 COM7).
  * ============================================================================
  */
 
 #include <Arduino.h>
-#include "driver/i2s.h"
+#include <ESP_I2S.h>
 #include <math.h>
 
-#define I2S_SD_PIN    13
-#define I2S_WS_PIN    1
-#define I2S_SCK_PIN   2
+#define I2S_SD_PIN    32
+#define I2S_WS_PIN    25
+#define I2S_SCK_PIN   14
 #define SAMPLE_RATE   16000
 #define BUFFER_PAIRS  256
 
+I2SClass i2sMic(I2S_NUM_0);
 // Buffer para captura estéreo (Left + Right intercalados)
 int32_t rawBuffer[BUFFER_PAIRS * 2];
 
-// Macro para garantir impressão tanto na Serial USB quanto na Serial0 (COM7)
+#if CONFIG_IDF_TARGET_ESP32S3
 #define LOG_PRINTLN(x) do { Serial.println(x); Serial0.println(x); } while(0)
 #define LOG_PRINTF(...) do { Serial.printf(__VA_ARGS__); Serial0.printf(__VA_ARGS__); } while(0)
+#else
+#define LOG_PRINTLN(x) Serial.println(x)
+#define LOG_PRINTF(...) Serial.printf(__VA_ARGS__)
+#endif
 
 void initI2S() {
-  i2s_config_t i2s_config = {
-    .mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_RX),
-    .sample_rate = SAMPLE_RATE,
-    .bits_per_sample = I2S_BITS_PER_SAMPLE_32BIT,
-    .channel_format = I2S_CHANNEL_FMT_RIGHT_LEFT, // Captura ambos os canais (Stereo)
-    .communication_format = I2S_COMM_FORMAT_STAND_I2S,
-    .intr_alloc_flags = ESP_INTR_FLAG_LEVEL1,
-    .dma_buf_count = 4,
-    .dma_buf_len = 256,
-    .use_apll = false,
-    .tx_desc_auto_clear = false,
-    .fixed_mclk = 0
-  };
-
-  i2s_pin_config_t pin_config = {
-    .bck_io_num = I2S_SCK_PIN,
-    .ws_io_num = I2S_WS_PIN,
-    .data_out_num = I2S_PIN_NO_CHANGE,
-    .data_in_num = I2S_SD_PIN
-  };
-
-  esp_err_t err = i2s_driver_install(I2S_NUM_0, &i2s_config, 0, NULL);
-  if (err != ESP_OK) {
-    LOG_PRINTF("[ERRO] Falha ao instalar driver I2S: 0x%04x\n", err);
-    return;
-  }
-
-  err = i2s_set_pin(I2S_NUM_0, &pin_config);
-  if (err != ESP_OK) {
-    LOG_PRINTF("[ERRO] Falha ao configurar pinos I2S: 0x%04x\n", err);
+  i2sMic.setPins(I2S_SCK_PIN, I2S_WS_PIN, -1, I2S_SD_PIN);
+  if (!i2sMic.begin(I2S_MODE_STD, SAMPLE_RATE, I2S_DATA_BIT_WIDTH_32BIT, I2S_SLOT_MODE_STEREO)) {
+    LOG_PRINTF("[ERRO] Falha ao inicializar I2S (err=%d)\n", i2sMic.lastError());
     return;
   }
 
@@ -65,13 +40,14 @@ void initI2S() {
 }
 
 void setup() {
-  // Inicializa ambas as portas para garantir que o monitor serial nunca fique em branco
   Serial.begin(115200);
+#if CONFIG_IDF_TARGET_ESP32S3
   Serial0.begin(115200);
+#endif
   delay(1200);
 
   LOG_PRINTLN("\n\n==================================================");
-  LOG_PRINTLN("     DIAGNÓSTICO DE MICROFONE I2S — ESP32-S3      ");
+  LOG_PRINTLN("      DIAGNÓSTICO DE MICROFONE I2S — ESP32        ");
   LOG_PRINTLN("==================================================");
   LOG_PRINTF("Pinos: SD=GPIO%d | WS=GPIO%d | SCK=GPIO%d\n", I2S_SD_PIN, I2S_WS_PIN, I2S_SCK_PIN);
   LOG_PRINTLN("--------------------------------------------------");
@@ -81,10 +57,9 @@ void setup() {
 }
 
 void loop() {
-  size_t bytesRead = 0;
-  esp_err_t res = i2s_read(I2S_NUM_0, rawBuffer, sizeof(rawBuffer), &bytesRead, portMAX_DELAY);
+  size_t bytesRead = i2sMic.readBytes((char*)rawBuffer, sizeof(rawBuffer));
 
-  if (res != ESP_OK || bytesRead == 0) {
+  if (bytesRead == 0) {
     delay(100);
     return;
   }
@@ -125,7 +100,7 @@ void loop() {
 
     if (nonZeroCount == 0) {
       LOG_PRINTLN("[SILÊNCIO TOTAL - 0.0] Todos os bits lidos são ZERO.");
-      LOG_PRINTLN("  -> Verifique: Pino SD no GPIO 13, VDD em 3.3V e GND.");
+      LOG_PRINTF("  -> Verifique: Pino SD no GPIO %d, VDD em 3.3V e GND.\n", I2S_SD_PIN);
     } 
     else if (rmsL > 3.0 && rmsR < 2.0) {
       LOG_PRINTF("✅ [CANAL ESQUERDO ATIVO] RMS: %.1f | (L/R no GND OK!)\n", rmsL);

@@ -13,15 +13,20 @@ export interface PricingRates {
 
 export const DEFAULT_PRICING: PricingRates = {
   llm: {
+    'groq:openai/gpt-oss-120b': { inputPerMillion: 0.15, outputPerMillion: 0.60 },
+    'groq:openai/gpt-oss-20b': { inputPerMillion: 0.075, outputPerMillion: 0.30 },
     // Groq Qwen 2.5 32B / 70B (Valores de referência de mercado)
     'groq:qwen/qwen3.8-27b': { inputPerMillion: 0.20, outputPerMillion: 0.60 },
     'groq:llama-3.3-70b-versatile': { inputPerMillion: 0.59, outputPerMillion: 0.79 },
-    // Google Gemini 1.5 Flash (Fallback)
+    // Google Gemini Flash (Fallback)
+    'gemini:gemini-3.5-flash': { inputPerMillion: 0.15, outputPerMillion: 0.60 },
+    'gemini:gemini-3.8-flash': { inputPerMillion: 0.15, outputPerMillion: 0.60 },
     'gemini:gemini-1.5-flash': { inputPerMillion: 0.075, outputPerMillion: 0.30 },
     // Default fallback para modelos não cadastrados
     'default': { inputPerMillion: 0.15, outputPerMillion: 0.60 },
   },
   stt: {
+    'groq:whisper-large-v3': 0.111 / 3600,
     // Groq Whisper-large-v3-turbo ($0.111 por hora ~ $0.0000308 por segundo)
     'groq:whisper-large-v3-turbo': 0.111 / 3600,
     // Deepgram Nova-2 ($0.0043 por minuto ~ $0.0000717 por segundo)

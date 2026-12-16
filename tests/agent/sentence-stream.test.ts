@@ -77,4 +77,72 @@ describe('SentenceAccumulator (Task 3 LLM Sentence Boundary Dispatch)', () => {
       'Esta frase não tem ponto final',
     ]);
   });
+
+  it('NÃO deve quebrar números com ponto de milhar (ex: 9.500) divididos entre tokens do streaming', () => {
+    const emitted: string[] = [];
+    const acc = new SentenceAccumulator({
+      minSentenceChars: 12,
+      onSentence: (s) => emitted.push(s),
+    });
+
+    // Reprodução exata do bug "9." + "500 quilômetros" quando o LLM envia "9", ".", "500" separados
+    const tokens = [
+      'A Longa Marcha durou de 1934 a 1935, ',
+      'quando o Exército Vermelho chinês percorreu cerca de ',
+      '9',
+      '.',
+      '500',
+      ' quilômetros para escapar do cerco nacionalista, ',
+      'consolidando o poder de Mao Tsé-Tung.',
+    ];
+    for (const token of tokens) {
+      acc.push(token);
+    }
+    acc.end();
+
+    expect(emitted).toEqual([
+      'A Longa Marcha durou de 1934 a 1935,',
+      'quando o Exército Vermelho chinês percorreu cerca de 9.500 quilômetros para escapar do cerco nacionalista, consolidando o poder de Mao Tsé-Tung.',
+    ]);
+  });
+
+  it('NÃO deve quebrar horários (14:30), decimais (3.14), reticências (...) ou siglas (a.C., E.U.A.) entre tokens', () => {
+    const emitted: string[] = [];
+    const acc = new SentenceAccumulator({
+      minSentenceChars: 12,
+      onSentence: (s) => emitted.push(s),
+    });
+
+    const tokens = [
+      'A reunião marcada para ', '14', ':', '30', ' terá taxa de ', '3', '.', '14', '% ',
+      'nos E', '.', 'U', '.', 'A', '.', ' desde 500 a', '.', 'C', '.', ' e segue', '.', '.', '.', ' firme.',
+    ];
+    for (const token of tokens) {
+      acc.push(token);
+    }
+    acc.end();
+
+    expect(emitted).toEqual([
+      'A reunião marcada para 14:30 terá taxa de 3.14% nos E.U.A. desde 500 a.C. e segue... firme.',
+    ]);
+  });
+
+  it('deve suprimir blocos <think>...</think> mesmo fragmentados entre tokens', () => {
+    const emitted: string[] = [];
+    const acc = new SentenceAccumulator({
+      minSentenceChars: 10,
+      onSentence: (s) => emitted.push(s),
+    });
+
+    const tokens = [
+      '<thi', 'nk>Vou pensar antes. ', 'Passo 1. Passo 2.</th', 'ink>',
+      'A resposta final está pronta.',
+    ];
+    for (const token of tokens) {
+      acc.push(token);
+    }
+    acc.end();
+
+    expect(emitted).toEqual(['A resposta final está pronta.']);
+  });
 });

@@ -31,6 +31,12 @@ export function isWhisperNoise(rawText: string): boolean {
   }
 
   // 4. Alucinações conhecidas do Whisper causadas por silêncio/ruído estático
+  // Repetição degenerada ("Eva, Eva, Eva, Eva...", "E, E, E, E"): alucinação típica de ruído contínuo
+  const repTokens = lower.replace(/[^\p{L}\p{N}\s]/gu, ' ').split(/\s+/).filter(Boolean);
+  if (repTokens.length >= 4 && new Set(repTokens).size <= 2) {
+    return true;
+  }
+
   const hallucinationPatterns = [
     /subt[íi]tulos/i,
     /legendas?\s+pela/i,
@@ -48,6 +54,12 @@ export function isWhisperNoise(rawText: string): boolean {
     /\(sil[êe]ncio\)/i,
     /\(aplausos\)/i,
     /\(m[úu]sica\)/i,
+    /acesse\s+(?:o\s+)?(?:nosso\s+)?site/i,
+    /\bwww\.[a-z0-9-]+\.[a-z]{2,}/i,
+    /jornal\s+brasil\s+atual/i,
+    /revis[ãa]o\s+de\s+legendas/i,
+    /compartilhe\s+(?:esse|este)\s+v[íi]deo/i,
+    /curta\s+e\s+compartilhe/i,
   ];
 
   for (const pattern of hallucinationPatterns) {

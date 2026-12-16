@@ -12,6 +12,21 @@ export interface GeminiLLMOptions {
   baseUrl?: string;
 }
 
+function sanitizeSchemaForGemini(schema: unknown): unknown {
+  if (Array.isArray(schema)) {
+    return schema.map(sanitizeSchemaForGemini);
+  }
+  if (schema && typeof schema === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(schema as Record<string, unknown>)) {
+      if (key === 'additionalProperties' || key === '$schema') continue;
+      out[key] = sanitizeSchemaForGemini(value);
+    }
+    return out;
+  }
+  return schema;
+}
+
 export class GeminiLLMProvider implements LLMProvider {
   public readonly name = 'gemini';
   public readonly model: string;
@@ -23,7 +38,7 @@ export class GeminiLLMProvider implements LLMProvider {
       throw new Error('GeminiLLMProvider requer uma chave API válida (apiKey).');
     }
     this.apiKey = options.apiKey;
-    this.model = options.model || 'gemini-1.5-flash';
+    this.model = options.model || 'gemini-3.5-flash';
     this.baseUrl = options.baseUrl || 'https://generativelanguage.googleapis.com/v1beta';
   }
 
@@ -108,7 +123,7 @@ export class GeminiLLMProvider implements LLMProvider {
       const functionDeclarations = options.tools.map((t) => ({
         name: t.function.name,
         description: t.function.description,
-        parameters: t.function.parameters,
+        parameters: sanitizeSchemaForGemini(t.function.parameters),
       }));
       payload.tools = [{ functionDeclarations }];
     }

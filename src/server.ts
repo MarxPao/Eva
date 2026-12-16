@@ -33,6 +33,23 @@ import { ConfirmationRequest } from './core/tools/types';
 import { isWhisperNoise } from './core/agent/whisper-filter';
 import { PipelineTrace } from './core/instrumentation/trace-logger';
 import { addWavHeader } from './pipeline/audio-transport';
+import {
+  decodeMp3ToPcm16,
+  streamPcmToEsp32,
+  updateEsp32SpeakerFlowControl,
+  resetEsp32SpeakerFlowControl,
+  generateTestTonePcm,
+  StreamingMp3ToPcm,
+  EspStreamClock,
+} from './pipeline/esp32-speaker';
+import { resolveProviderKeys } from './core/providers/key-pool';
+import { mediaController } from './core/media/media-controller';
+import { searchYouTubeVideos, fetchYouTubePlaylistByUrl } from './tools/low-risk/youtube-media';
+import { evaStore } from './core/memory/eva-store';
+import { lifeOsStore, parseDurationMs } from './core/memory/life-os-store';
+import { actionsStore, normalizeBrazilianPhone } from './core/memory/actions-store';
+import { youtubeOAuth } from './core/media/youtube-oauth';
+import { launchSystemUri, resolveShoppingApp, realizarLigacaoTool, acionarCompraAppTool } from './tools/sensitive/ligacoes-compras';
 
 // =========================================================================
 // Cache de Síntese de Voz (TTS) em Memória — Elimina Dupla Latência
@@ -62,21 +79,27 @@ function setCachedTts(text: string, buffer: Buffer) {
 dotenv.config();
 
 const PORT = parseInt(process.env.PORT || '8080', 10);
-const GROQ_API_KEY = process.env.GROQ_API_KEY || '';
-const GROQ_MODEL = process.env.GROQ_MODEL || 'openai/gpt-oss-20b';
-const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
-const DEEPGRAM_API_KEY = process.env.DEEPGRAM_API_KEY;
+const GROQ_API_KEYS = resolveProviderKeys('GROQ');
+const GROQ_MODEL = process.env.GROQ_MODEL || 'openai/gpt-oss-120b';
+const GEMINI_API_KEYS = resolveProviderKeys('GEMINI');
+const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3.5-flash';
+const DEEPGRAM_API_KEYS = resolveProviderKeys('DEEPGRAM');
 
-if (!GROQ_API_KEY) {
-  console.warn('[AVISO] GROQ_API_KEY não encontrada no .env. Configure para usar os recursos de IA.');
+if (GROQ_API_KEYS.length === 0 && GEMINI_API_KEYS.length === 0) {
+  console.warn('[AVISO] Nenhuma chave de IA (GROQ/GEMINI) encontrada no .env. Configure para usar os recursos de IA.');
+} else {
+  console.log(
+    `[KeyPool] Chaves carregadas -> Groq: ${GROQ_API_KEYS.length} | Gemini: ${GEMINI_API_KEYS.length} | Deepgram: ${DEEPGRAM_API_KEYS.length}`
+  );
 }
 
-// Inicializa a Voice Pipeline ponta a ponta
+// Inicializa a Voice Pipeline ponta a ponta com pool multikey
 const voicePipeline = createDefaultVoicePipeline({
-  groqApiKey: GROQ_API_KEY,
+  groqApiKeys: GROQ_API_KEYS,
   groqModel: GROQ_MODEL,
-  geminiApiKey: GEMINI_API_KEY,
-  deepgramApiKey: DEEPGRAM_API_KEY,
+  geminiApiKeys: GEMINI_API_KEYS,
+  geminiModel: GEMINI_MODEL,
+  deepgramApiKeys: DEEPGRAM_API_KEYS,
 });
 
 const MIME_TYPES: Record<string, string> = {
@@ -99,7 +122,50 @@ declare const WebSocket: any;
 const sseClients: Set<http.ServerResponse> = new Set();
 let espWsClient: any = null;
 let isEspWsConnected = false;
-const ESP32_IP = process.env.ESP32_IP || '192.168.100.87';
+let espReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+let ESP32_IP = process.env.ESP32_IP || '192.168.100.87';
+
+// =========================================================================
+// Ajustes de Áudio ao vivo (painel "mesa de som"): persistidos em data/audio-tuning.json
+// e reenviados ao ESP32 a cada conexão.
+// =========================================================================
+const AUDIO_TUNING_FILE = path.join(__dirname, '..', 'data', 'audio-tuning.json');
+const AUDIO_TUNING_LIMITS: Record<string, [number, number, number]> = {
+  // chave: [min, max, padrão]
+  gain: [0, 1, 0.45],
+  hpf: [0, 2000, 300],
+  lpf: [0, 11500, 9000],
+  pres: [-6, 12, 3],
+  lim: [0.3, 1, 0.8],
+  pre: [512, 14336, 4096],
+  mic: [0.25, 4, 1],
+};
+function sanitizeAudioTuning(input: any, base: Record<string, number>): Record<string, number> {
+  const out = { ...base };
+  for (const [k, [min, max]] of Object.entries(AUDIO_TUNING_LIMITS)) {
+    const v = Number(input?.[k]);
+    if (input && k in input && Number.isFinite(v)) out[k] = Math.max(min, Math.min(max, v));
+  }
+  return out;
+}
+const AUDIO_TUNING_DEFAULTS: Record<string, number> = Object.fromEntries(
+  Object.entries(AUDIO_TUNING_LIMITS).map(([k, v]) => [k, v[2]])
+);
+let audioTuning: Record<string, number> = (() => {
+  try {
+    return sanitizeAudioTuning(JSON.parse(fs.readFileSync(AUDIO_TUNING_FILE, 'utf8')), AUDIO_TUNING_DEFAULTS);
+  } catch {
+    return { ...AUDIO_TUNING_DEFAULTS };
+  }
+})();
+function saveAudioTuning(): void {
+  try {
+    fs.mkdirSync(path.dirname(AUDIO_TUNING_FILE), { recursive: true });
+    fs.writeFileSync(AUDIO_TUNING_FILE, JSON.stringify(audioTuning, null, 2));
+  } catch (err) {
+    console.error('[AudioTuning] Falha ao salvar ajustes:', err);
+  }
+}
 
 function broadcastToClients(data: string) {
   for (const client of sseClients) {
@@ -111,13 +177,248 @@ function broadcastToClients(data: string) {
   }
 }
 
+// Propaga eventos do player de mídia (YouTube) e módulos de Organização em tempo real via SSE
+mediaController.on('media_event', (payload) => {
+  if (payload.action === 'play' && payload.currentTrack?.videoId) {
+    try {
+      actionsStore.recordMediaPlay(payload.currentTrack);
+    } catch {}
+  }
+  broadcastToClients(JSON.stringify({ type: 'media_update', ...payload }));
+});
+lifeOsStore.on('update', (payload) => {
+  broadcastToClients(JSON.stringify({ type: 'life_os_update', ...payload }));
+});
+actionsStore.on('update', (payload) => {
+  broadcastToClients(JSON.stringify({ type: 'actions_update', ...payload }));
+});
+youtubeOAuth.on('auth_update', (status) => {
+  broadcastToClients(JSON.stringify({ type: 'youtube_auth_update', status }));
+});
+
 import { hasEvaWakeWord, cleanEvaPrefix, ActiveInteractionState } from './core/agent/barge-in';
+import {
+  SpeechModeState,
+  LONG_LISTEN_SILENCE_MS,
+  LONG_LISTEN_MAX_CHUNKS,
+  LONG_LISTEN_MAX_DURATION_MS,
+  CONVERSATION_MODE_TIMEOUT_MS,
+  FOLLOWUP_WINDOW_MS,
+  MAX_PROGRESSIVE_STITCHES,
+  analyzeUtteranceCompleteness,
+  detectLongListenStart,
+  detectLongListenControl,
+  detectConversationModeCommand,
+  isLikelySpeakerEcho,
+} from './core/agent/speech-turn-manager';
 
 // =========================================================================
 // Gerenciador de Interrupção Conversacional (Barge-In) e Sessões Ativas
 // =========================================================================
 let activeInteraction: ActiveInteractionState | null = null;
 let lastSpeakerActiveTime = 0;
+let lastEvaReplyText = '';
+let lastEvaReplyAt = 0;
+let esp32FollowUpUntil = 0;
+let conversationModeUntil = 0;
+let espSpeakerQueue: Promise<void> = Promise.resolve();
+
+interface PendingEspUtterance {
+  text: string;
+  sttMs: number;
+  tStart: number;
+  trace: PipelineTrace;
+  stitchCount: number;
+  timer: ReturnType<typeof setTimeout>;
+}
+let pendingEspUtterance: PendingEspUtterance | null = null;
+
+interface LongListenSession {
+  chunks: string[];
+  startedAt: number;
+  sttMsTotal: number;
+  tStart: number;
+  trace: PipelineTrace;
+  timer: ReturnType<typeof setTimeout>;
+}
+let longListenSession: LongListenSession | null = null;
+
+function getSpeechModeState(): SpeechModeState {
+  const now = Date.now();
+  return {
+    longListenActive: !!longListenSession,
+    longListenChunks: longListenSession?.chunks.length ?? 0,
+    longListenTextPreview: longListenSession ? longListenSession.chunks.join(' ').slice(-180) : '',
+    conversationModeActive: now < conversationModeUntil,
+    conversationExpiresAt: now < conversationModeUntil ? conversationModeUntil : 0,
+    followUpActive: now >= lastSpeakerActiveTime && now < esp32FollowUpUntil,
+    followUpExpiresAt: now < esp32FollowUpUntil ? esp32FollowUpUntil : 0,
+  };
+}
+
+function broadcastSpeechModeState(): void {
+  broadcastToClients(JSON.stringify({ type: 'listen_mode_update', ...getSpeechModeState() }));
+}
+
+async function speakQuickFeedback(text: string): Promise<void> {
+  try {
+    let mp3 = getCachedTts(text);
+    if (!mp3) {
+      const ttsRes = await voicePipeline['ttsOrchestrator'].execute(
+        (tts) => tts.synthesize(text),
+        'Quick_Feedback_TTS'
+      );
+      mp3 = ttsRes.result.audioBuffer;
+      if (mp3 && mp3.length > 0) setCachedTts(text, mp3);
+    }
+    if (!mp3 || mp3.length === 0) return;
+
+    const estMs = Math.max(700, Math.round((mp3.length / 6000 + 0.3) * 1000));
+    lastSpeakerActiveTime = Math.max(lastSpeakerActiveTime, Date.now() + estMs + 600);
+    lastEvaReplyText = text;
+    lastEvaReplyAt = lastSpeakerActiveTime;
+
+    if (espWsClient && isEspWsConnected) {
+      try {
+        espWsClient.send(JSON.stringify({ cmd: 'speaker', speaking: true, durationMs: estMs }));
+      } catch {}
+    }
+
+    broadcastToClients(JSON.stringify({
+      type: 'audio_sentence_chunk',
+      index: 0,
+      data: mp3.toString('base64'),
+      format: 'audio/mpeg',
+    }));
+    enqueueMp3ForEsp32(mp3);
+  } catch (err) {
+    console.error('[QuickFeedback TTS Error]', err);
+  }
+}
+
+function scheduleLongListenCommit(delayMs = LONG_LISTEN_SILENCE_MS): void {
+  if (!longListenSession) return;
+  clearTimeout(longListenSession.timer);
+  longListenSession.timer = setTimeout(() => {
+    commitLongListen('silence_timeout').catch((err) => {
+      console.error('[LongListen Commit Error]', err);
+    });
+  }, delayMs);
+}
+
+function startLongListenSession(initialRemainder: string, trace: PipelineTrace, sttMs: number, tStart: number): void {
+  if (longListenSession) {
+    clearTimeout(longListenSession.timer);
+  }
+  const chunks = initialRemainder ? [initialRemainder] : [];
+  longListenSession = {
+    chunks,
+    startedAt: Date.now(),
+    sttMsTotal: sttMs,
+    tStart,
+    trace,
+    timer: setTimeout(() => {}, 0),
+  };
+  // Se vamos responder "Pode falar.", dá uma folga inicial extra para o usuário começar a falar
+  const initialDelay = initialRemainder ? LONG_LISTEN_SILENCE_MS : LONG_LISTEN_SILENCE_MS + 3000;
+  scheduleLongListenCommit(initialDelay);
+  console.log(`[LONG LISTEN] 🎙️ Modo Escuta Longa iniciado${initialRemainder ? ` (com trecho inicial: "${initialRemainder}")` : ''}.`);
+  broadcastSpeechModeState();
+  broadcastToClients(JSON.stringify({
+    type: 'voice_status',
+    state: 'listening',
+    message: initialRemainder
+      ? 'Escuta longa ativa (1 trecho) — continue falando ou diga "pode responder"'
+      : 'Escuta longa ativa — pode falar à vontade e diga "pode responder" ao terminar',
+  }));
+}
+
+async function commitLongListen(reason: string): Promise<any> {
+  const session = longListenSession;
+  if (!session) return { ignored: true, reason: 'no_long_listen_session' };
+  clearTimeout(session.timer);
+  longListenSession = null;
+  broadcastSpeechModeState();
+
+  const fullText = session.chunks.join(' ').replace(/\s+/g, ' ').trim();
+  if (!fullText) {
+    console.log(`[LONG LISTEN] Encerrado sem conteúdo (${reason}).`);
+    broadcastToClients(JSON.stringify({
+      type: 'voice_status',
+      state: 'idle',
+      message: 'Pronto para ouvir',
+    }));
+    return { userInputText: '', reply: '', ignored: true, reason: 'long_listen_empty' };
+  }
+
+  console.log(`[LONG LISTEN] ✅ Enviando discurso acumulado (${session.chunks.length} trechos, ${fullText.length} chars, motivo=${reason}): "${fullText}"`);
+  return executeConfirmedVoiceTurn(fullText, session.trace, session.sttMsTotal, session.tStart, {
+    fromLongListen: true,
+  });
+}
+
+function cancelLongListen(speakAck = true): void {
+  if (!longListenSession) return;
+  clearTimeout(longListenSession.timer);
+  longListenSession = null;
+  console.log('[LONG LISTEN] ❌ Modo Escuta Longa cancelado pelo usuário.');
+  broadcastSpeechModeState();
+  broadcastToClients(JSON.stringify({
+    type: 'voice_status',
+    state: 'idle',
+    message: 'Pronto para ouvir',
+  }));
+  if (speakAck) {
+    void speakQuickFeedback('Tudo bem, cancelei.');
+  }
+}
+
+// Nunca injeta frases de wake-word ("Olá, Eva...") nem fatos pessoais no prompt do Whisper:
+// em silêncio, ruído ou fim de podcast o Whisper v3-turbo ecoa o próprio prompt literalmente, gerando falsas ativações.
+function buildWhisperPrompt(): string | undefined {
+  return undefined;
+}
+
+/**
+ * Fluxo contínuo de MP3 → ESP32: decodifica e envia cada pedaço assim que chega do TTS,
+ * sem esperar a frase inteira. Usa a mesma fila de reprodução (ordem preservada).
+ */
+function createEsp32Mp3Stream(abortSignal?: AbortSignal) {
+  const decoder = new StreamingMp3ToPcm();
+  let clock: EspStreamClock | null = null;
+  return {
+    push(chunk: Buffer) {
+      espSpeakerQueue = espSpeakerQueue
+        .then(async () => {
+          if (abortSignal?.aborted || !espWsClient || !isEspWsConnected) return;
+          const pcm = await decoder.decode(chunk);
+          if (pcm.length === 0 || abortSignal?.aborted) return;
+          if (!clock) clock = { start: Date.now(), sent: 0 };
+          await streamPcmToEsp32(espWsClient, pcm, decoder.sampleRate, abortSignal, 1024, clock);
+        })
+        .catch((err) => console.error('[ESP32 Speaker] Erro no streaming de áudio:', err));
+    },
+    end() {
+      espSpeakerQueue = espSpeakerQueue.then(() => decoder.free());
+    },
+  };
+}
+
+function enqueueMp3ForEsp32(mp3Chunk: Buffer, abortSignal?: AbortSignal) {
+  if (!espWsClient || !isEspWsConnected) return;
+  espSpeakerQueue = espSpeakerQueue
+    .then(async () => {
+      if (abortSignal?.aborted || !espWsClient || !isEspWsConnected) return;
+      const { pcm, sampleRate } = await decodeMp3ToPcm16(mp3Chunk);
+      if (abortSignal?.aborted || !espWsClient || !isEspWsConnected) return;
+      await streamPcmToEsp32(espWsClient, pcm, sampleRate, abortSignal);
+    })
+    .catch((err) => {
+      console.error('[ESP32 Speaker] Erro ao transmitir áudio PCM:', err);
+    });
+}
+
+let bargeInAcceptUntil = 0;
 
 export function interruptActiveInteraction(newPrompt?: string): {
   wasInterrupted: boolean;
@@ -126,7 +427,8 @@ export function interruptActiveInteraction(newPrompt?: string): {
 } {
   const isCurrentlySpeaking = !!(
     activeInteraction &&
-    (activeInteraction.isSpeaking || Date.now() < activeInteraction.speakingUntil)
+    activeInteraction.isSpeaking &&
+    Date.now() < activeInteraction.speakingUntil
   );
 
   if (activeInteraction && isCurrentlySpeaking) {
@@ -150,6 +452,7 @@ export function interruptActiveInteraction(newPrompt?: string): {
     );
 
     // Notifica o ESP32 para reativar o VAD imediatamente sem espera
+    resetEsp32SpeakerFlowControl();
     if (espWsClient && isEspWsConnected) {
       try {
         espWsClient.send(JSON.stringify({ cmd: 'speaker', speaking: false, interrupt: true }));
@@ -173,53 +476,303 @@ interface AudioStreamSession {
 
 let activeStreamSession: AudioStreamSession | null = null;
 
-async function processVoiceAudioBuffer(audioBuffer: Buffer, trace: PipelineTrace) {
+function isContainerAudio(buf: Buffer): boolean {
+  if (buf.length >= 4) {
+    const head = buf.subarray(0, 4);
+    const ascii = head.toString('ascii');
+    if (ascii === 'RIFF' || ascii === 'OggS') return true;
+    if (head[0] === 0x1a && head[1] === 0x45 && head[2] === 0xdf && head[3] === 0xa3) return true;
+  }
+  if (buf.length >= 8 && buf.subarray(4, 8).toString('ascii') === 'ftyp') return true;
+  return false;
+}
+
+async function processVoiceAudioBuffer(
+  audioBuffer: Buffer,
+  trace: PipelineTrace,
+  opts: { wakeWordRequired?: boolean; source?: string } = {}
+) {
+  const tStart = Date.now();
   broadcastToClients(JSON.stringify({
     type: 'voice_status',
     state: 'processing',
     message: 'Transcrevendo áudio do microfone...',
   }));
 
-  // 1. Transcrição STT (Groq Whisper / Deepgram)
+  // 1. Transcrição STT (Groq Whisper / Deepgram) com contexto pt-BR dinâmico
+  const tStt0 = Date.now();
+  // Reaquece a conexão do TTS em paralelo com o STT (o socket do Edge esfria quando ocioso)
+  try {
+    (voicePipeline['ttsOrchestrator'].getPrimary() as any)?.refreshIfIdle?.();
+  } catch {}
+  const whisperPrompt = buildWhisperPrompt();
   const sttResult = await voicePipeline['sttOrchestrator'].execute(
-    (stt) => stt.transcribe(audioBuffer, { language: 'pt' }),
+    (stt) => stt.transcribe(audioBuffer, { language: 'pt', prompt: whisperPrompt }),
     'Pipeline_Voice_STT'
   );
+  const sttMs = Date.now() - tStt0;
   trace.mark('t2');
 
-  const userInputText = (sttResult.result.text || '').trim();
+  let userInputText = (sttResult.result.text || '').trim();
+
+  if (userInputText) {
+    console.log(`[STT Ouvido] (${sttMs}ms${opts.source ? ` · ${opts.source}` : ''}): "${userInputText}"`);
+  }
 
   // 2. Filtro Anti-Ruído Inteligente: se for ruído de fundo, respiração ou alucinação do Whisper, descarta
-  if (isWhisperNoise(userInputText)) {
-    console.log(`[STT Anti-Ruído] Descartado áudio sem fala legítima: "${userInputText}"`);
+  if (!userInputText || isWhisperNoise(userInputText)) {
+    if (userInputText) {
+      console.log(`[STT Anti-Ruído] Descartado áudio sem fala legítima: "${userInputText}"`);
+      broadcastToClients(JSON.stringify({
+        type: 'stt_heard',
+        text: userInputText,
+        accepted: false,
+        reason: 'noise',
+        sttMs,
+      }));
+    }
     broadcastToClients(JSON.stringify({
       type: 'voice_status',
       state: 'idle',
       message: 'Pronto para ouvir',
     }));
-    return { userInputText: '', reply: '', ignored: true };
+    return { userInputText: '', reply: '', ignored: true, reason: 'noise', sttMs };
   }
 
-  // 2.1 Cancelamento de Eco Inteligente com Suporte a Interrupção (Barge-In com 'eva:')
-  const isSpeakingNow = !!(
-    (activeInteraction && (activeInteraction.isSpeaking || Date.now() < activeInteraction.speakingUntil)) ||
-    Date.now() < lastSpeakerActiveTime
-  );
+  // 2.0 Costura semântica de fala (ESP32): se havia uma frase incompleta aguardando continuação, mescla!
+  let stitchCount = 0;
+  let mergedFromPending = false;
+  if (opts.source === 'esp32' && pendingEspUtterance) {
+    clearTimeout(pendingEspUtterance.timer);
+    userInputText = `${pendingEspUtterance.text} ${userInputText}`.replace(/\s+/g, ' ').trim();
+    stitchCount = pendingEspUtterance.stitchCount + 1;
+    mergedFromPending = true;
+    pendingEspUtterance = null;
+    console.log(`[STITCH] 🔗 Continuação mesclada (#${stitchCount}): "${userInputText}"`);
+  }
 
   const containsEva = hasEvaWakeWord(userInputText);
 
+  // 2.1 Cancelamento de Eco Inteligente com Suporte a Interrupção (Barge-In com 'eva')
+  const isSpeakingNow = !!(
+    (activeInteraction && activeInteraction.isSpeaking && Date.now() < activeInteraction.speakingUntil) ||
+    Date.now() < lastSpeakerActiveTime
+  );
+
   if (isSpeakingNow) {
-    // Se a EVA estava falando pelos alto-falantes e o áudio NÃO contém a chamada 'eva:',
-    // trata-se de eco acústico captado do próprio cômodo. Descarta para evitar auto-resposta.
     if (!containsEva) {
-      console.log(`[AEC Anti-Eco] Áudio captado durante fala da EVA sem prefixo 'eva' descartado: "${userInputText}"`);
-      return { userInputText: '', reply: '', ignored: true, reason: 'aec_echo_without_wake_word' };
+      console.log(`[AEC Anti-Eco] Áudio captado durante fala da EVA sem wake word 'Eva' descartado: "${userInputText}"`);
+      broadcastToClients(JSON.stringify({
+        type: 'stt_heard',
+        text: userInputText,
+        accepted: false,
+        reason: 'aec_echo_without_wake_word',
+        sttMs,
+      }));
+      return { userInputText: '', reply: '', ignored: true, reason: 'aec_echo_without_wake_word', sttMs };
     }
-    console.log(`[BARGE-IN] Comando 'eva' detectado durante fala da EVA! Interrompendo resposta anterior...`);
+    console.log(`[BARGE-IN] Wake word 'Eva' detectada durante fala da EVA! Interrompendo resposta anterior...`);
   }
+
+  // 2.1b Proteção contra eco residual logo após o alto-falante parar (importante para Modo Conversa / Follow-up)
+  if (!containsEva && Date.now() < lastEvaReplyAt + 6000 && isLikelySpeakerEcho(userInputText, lastEvaReplyText)) {
+    console.log(`[AEC Anti-Eco Residual] Descartado eco da própria resposta da EVA: "${userInputText}"`);
+    broadcastToClients(JSON.stringify({
+      type: 'stt_heard',
+      text: userInputText,
+      accepted: false,
+      reason: 'aec_residual_echo',
+      sttMs,
+    }));
+    return { userInputText: '', reply: '', ignored: true, reason: 'aec_residual_echo', sttMs };
+  }
+
+  // 2.1c Modo Escuta Longa ativo: acumula trechos sem exigir wake word nem cortar pausas de pensamento
+  if (longListenSession) {
+    const control = detectLongListenControl(userInputText);
+    if (control.action === 'cancel') {
+      cancelLongListen(true);
+      return { userInputText, reply: '', ignored: true, reason: 'long_listen_cancelled', sttMs };
+    }
+
+    const segmentToAdd = (longListenSession.chunks.length === 0 && containsEva)
+      ? cleanEvaPrefix(control.cleanedSegment)
+      : control.cleanedSegment;
+
+    if (segmentToAdd) {
+      longListenSession.chunks.push(segmentToAdd);
+      longListenSession.sttMsTotal += sttMs;
+      broadcastToClients(JSON.stringify({
+        type: 'stt_heard',
+        text: segmentToAdd,
+        accepted: true,
+        longListen: true,
+        sttMs,
+      }));
+    }
+
+    if (
+      control.action === 'commit' ||
+      longListenSession.chunks.length >= LONG_LISTEN_MAX_CHUNKS ||
+      Date.now() - longListenSession.startedAt >= LONG_LISTEN_MAX_DURATION_MS
+    ) {
+      return commitLongListen(control.action === 'commit' ? 'voice_close' : 'limit_reached');
+    }
+
+    scheduleLongListenCommit(LONG_LISTEN_SILENCE_MS);
+    broadcastSpeechModeState();
+    broadcastToClients(JSON.stringify({
+      type: 'voice_status',
+      state: 'listening',
+      message: `Escuta longa (${longListenSession.chunks.length} trecho${longListenSession.chunks.length === 1 ? '' : 's'}) — continue ou diga "pode responder"`,
+    }));
+    return { userInputText: segmentToAdd, reply: '', ignored: false, stitching: true, longListen: true, sttMs };
+  }
+
+  // 2.2 Modo Wake Word Contínuo ("Eva") com suporte a Modo Conversa Contínua e janela Follow-up pós-resposta
+  const now = Date.now();
+  const inConversationMode = now < conversationModeUntil;
+  const inFollowUpWindow = now >= lastSpeakerActiveTime && now < esp32FollowUpUntil;
+  const wordCount = userInputText.split(/\s+/).filter(Boolean).length;
+  // Após um barge-in físico (usuário falou por cima da EVA), a próxima fala é aceita sem "Eva"
+  const afterBargeIn = now < bargeInAcceptUntil;
+  if (afterBargeIn) bargeInAcceptUntil = 0;
+  // Sem "Eva", só aceita fala com conteúdo real (evita fragmentos de ruído tipo "Oi.", "Ago.", "Póra."):
+  // follow-up exige >= 3 palavras; conversa/barge-in exigem >= 2 palavras.
+  const letterCount = (userInputText.match(/\p{L}/gu) || []).length;
+  const hasRealContent = (minWords: number) => wordCount >= minWords && letterCount >= 8;
+  const acceptedWithoutWake =
+    mergedFromPending ||
+    (inConversationMode && hasRealContent(2)) ||
+    (afterBargeIn && hasRealContent(2)) ||
+    (inFollowUpWindow && hasRealContent(3));
+
+  if (opts.wakeWordRequired && !containsEva && !acceptedWithoutWake) {
+    console.log(`[WAKE] Ignorado (sem wake word "Eva"): "${userInputText}"`);
+    broadcastToClients(JSON.stringify({
+      type: 'stt_heard',
+      text: userInputText,
+      accepted: false,
+      reason: 'missing_wake_word',
+      sttMs,
+    }));
+    broadcastToClients(JSON.stringify({
+      type: 'voice_status',
+      state: 'idle',
+      message: 'Aguardando "Eva"...',
+    }));
+    return { userInputText, reply: '', ignored: true, reason: 'missing_wake_word', sttMs };
+  }
+
+  const cleanedForCheck = containsEva ? cleanEvaPrefix(userInputText) : userInputText;
+
+  // 2.2b Comandos de Modo Conversa Contínua ("Eva, vamos conversar" / "sair do modo conversa")
+  const convCmd = detectConversationModeCommand(cleanedForCheck);
+  if (convCmd === 'start' && (containsEva || inConversationMode || !opts.wakeWordRequired)) {
+    conversationModeUntil = Date.now() + CONVERSATION_MODE_TIMEOUT_MS;
+    console.log('[CONVERSATION MODE] 💬 Modo Conversa Contínua ativado (90s por turno).');
+    broadcastSpeechModeState();
+    broadcastToClients(JSON.stringify({
+      type: 'voice_status',
+      state: 'listening',
+      message: 'Modo conversa ativo — pode falar sem repetir "Eva"',
+    }));
+    void speakQuickFeedback('Modo conversa ativado. Pode falar comigo sem repetir meu nome.');
+    return { userInputText, reply: 'Modo conversa ativado. Pode falar comigo sem repetir meu nome.', ignored: false, sttMs };
+  }
+  if (convCmd === 'stop' && (inConversationMode || containsEva)) {
+    conversationModeUntil = 0;
+    esp32FollowUpUntil = 0;
+    console.log('[CONVERSATION MODE] 🔇 Modo Conversa Contínua encerrado.');
+    broadcastSpeechModeState();
+    broadcastToClients(JSON.stringify({
+      type: 'voice_status',
+      state: 'idle',
+      message: 'Pronto para ouvir',
+    }));
+    void speakQuickFeedback('Modo conversa encerrado. É só chamar quando precisar.');
+    return { userInputText, reply: 'Modo conversa encerrado. É só chamar quando precisar.', ignored: false, sttMs };
+  }
+
+  // 2.2c Gatilho verbal de Modo Escuta Longa ("Eva, me escuta..." / "Eva, modo longo")
+  if (containsEva || inConversationMode || !opts.wakeWordRequired) {
+    const longTrigger = detectLongListenStart(cleanedForCheck);
+    if (longTrigger.matched) {
+      startLongListenSession(longTrigger.remainder, trace, sttMs, tStart);
+      if (!longTrigger.remainder) {
+        void speakQuickFeedback('Pode falar.');
+      }
+      return { userInputText, reply: '', ignored: false, stitching: true, longListen: true, sttMs };
+    }
+  }
+
+  // Renova timeout do Modo Conversa quando uma fala legítima entra
+  if (inConversationMode) {
+    conversationModeUntil = Date.now() + CONVERSATION_MODE_TIMEOUT_MS;
+  }
+
+  // 2.3 Costura semântica progressiva (0ms de atraso para comandos rápidos; janela progressiva para frases complexas)
+  if (opts.source === 'esp32' && stitchCount < MAX_PROGRESSIVE_STITCHES) {
+    const completeness = analyzeUtteranceCompleteness(userInputText, cleanedForCheck, stitchCount);
+    if (completeness.incomplete) {
+      console.log(
+        `[STITCH] ⏳ Frase em aberto (${completeness.reason}, #${stitchCount + 1}: "${userInputText}") — aguardando ${completeness.graceMs}ms por continuação...`
+      );
+      broadcastToClients(JSON.stringify({
+        type: 'voice_status',
+        state: 'listening',
+        message: 'Ouvindo continuação...',
+      }));
+      const capturedText = userInputText;
+      const timer = setTimeout(() => {
+        const pending = pendingEspUtterance;
+        pendingEspUtterance = null;
+        if (pending) {
+          console.log(`[STITCH] ✅ Tempo esgotado — processando frase completa: "${pending.text}"`);
+          executeConfirmedVoiceTurn(pending.text, pending.trace, pending.sttMs, pending.tStart).catch((err) => {
+            console.error('[STITCH Flush Error]', err);
+          });
+        }
+      }, completeness.graceMs);
+
+      pendingEspUtterance = {
+        text: capturedText,
+        sttMs,
+        tStart,
+        trace,
+        stitchCount,
+        timer,
+      };
+      return { userInputText: capturedText, reply: '', ignored: false, stitching: true, sttMs };
+    }
+  }
+
+  return executeConfirmedVoiceTurn(userInputText, trace, sttMs, tStart);
+}
+
+async function executeConfirmedVoiceTurn(
+  userInputText: string,
+  trace: PipelineTrace,
+  sttMs: number,
+  tStart: number,
+  turnOpts: { fromLongListen?: boolean } = {}
+) {
+  const containsEva = hasEvaWakeWord(userInputText);
+
+  // Notifica imediatamente o frontend do texto ouvido (feedback instantâneo antes do LLM)
+  broadcastToClients(JSON.stringify({
+    type: 'stt_heard',
+    text: userInputText,
+    accepted: true,
+    sttMs,
+  }));
 
   // Interrompe fala anterior se estiver em andamento (barge-in)
   const interruption = interruptActiveInteraction(userInputText);
+
+  // Se o usuário disse apenas "Eva" (sem comando após o nome), envia saudação curta ao agente
+  const cleanedPrompt = containsEva ? cleanEvaPrefix(userInputText) : userInputText;
+  const effectivePrompt = cleanedPrompt || 'Oi Eva';
 
   const currentInteractionId = `voice_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
   const currentAbortController = new AbortController();
@@ -230,45 +783,97 @@ async function processVoiceAudioBuffer(audioBuffer: Buffer, trace: PipelineTrace
     prompt: userInputText,
     partialReply: '',
     isSpeaking: true,
-    speakingUntil: Date.now() + 4000,
+    speakingUntil: Date.now() + 15000,
   };
 
   console.log(`[STT Fala Confirmada] Usuário disse: "${userInputText}"${interruption.wasInterrupted ? ' [INTERROMPENDO RESPOSTA ANTERIOR]' : ''}`);
 
   let hasDispatchedFirstAudio = false;
+  const tLlmStart = Date.now();
+  let llmFirstTokenMs = 0;
+  let ttsFirstAudioMs = 0;
+  let firstSentenceEspStream: ReturnType<typeof createEsp32Mp3Stream> | null = null;
 
-  // 3. Processamento do agente e síntese TTS em pipeline direto com suporte a refatoração
-  const result = await voicePipeline.processText(userInputText, [], {
-    synthesizeAudio: true,
-    trace,
-    abortSignal: currentAbortController.signal,
-    interruptedFrom: interruption.wasInterrupted ? {
-      previousPrompt: interruption.previousPrompt || '',
-      partialResponse: interruption.partialReply || '',
-    } : undefined,
-    onToken: (token) => {
-      if (activeInteraction && activeInteraction.id === currentInteractionId) {
-        activeInteraction.partialReply += token;
-      }
-    },
-    onSentenceAudio: (audioChunk, sentenceIndex) => {
-      if (currentAbortController.signal.aborted) return;
-      if (!hasDispatchedFirstAudio) {
-        hasDispatchedFirstAudio = true;
-        trace.mark('t6');
-      }
-      broadcastToClients(JSON.stringify({
-        type: 'audio_sentence_chunk',
-        index: sentenceIndex,
-        data: audioChunk.toString('base64'),
-        format: 'audio/mpeg',
-      }));
-    },
-  });
+  // 3. Processamento do agente e síntese TTS em pipeline direto com memória adaptativa
+  //    (6 msgs para comandos rápidos; 14 msgs em Modo Conversa ou falas longas/discursos)
+  const isLongSpeech = !!(turnOpts.fromLongListen || effectivePrompt.length >= 220);
+  const historyWindow = (isLongSpeech || Date.now() < conversationModeUntil) ? 14 : 6;
+  let result;
+  try {
+    result = await voicePipeline.processText(effectivePrompt, evaStore.getConversationHistory().slice(-historyWindow), {
+      synthesizeAudio: true,
+      trace,
+      abortSignal: currentAbortController.signal,
+      longSpeechContext: isLongSpeech,
+      interruptedFrom: interruption.wasInterrupted ? {
+        previousPrompt: interruption.previousPrompt || '',
+        partialResponse: interruption.partialReply || '',
+      } : undefined,
+      onToken: (token) => {
+        if (!llmFirstTokenMs && token) {
+          llmFirstTokenMs = Date.now() - tLlmStart;
+        }
+        if (activeInteraction && activeInteraction.id === currentInteractionId) {
+          activeInteraction.partialReply += token;
+        }
+      },
+      onFirstSentenceAudioChunk: (chunk) => {
+        if (currentAbortController.signal.aborted || !espWsClient || !isEspWsConnected) return;
+        if (!firstSentenceEspStream) {
+          firstSentenceEspStream = createEsp32Mp3Stream(currentAbortController.signal);
+          if (!hasDispatchedFirstAudio) {
+            hasDispatchedFirstAudio = true;
+            ttsFirstAudioMs = Date.now() - tLlmStart;
+            trace.mark('t6');
+          }
+        }
+        firstSentenceEspStream.push(chunk);
+      },
+      onSentenceAudio: (audioChunk, sentenceIndex) => {
+        if (currentAbortController.signal.aborted) return;
+        const chunkEstMs = Math.max(2000, Math.round((audioChunk.length / 6000 + 1.0) * 1000));
+        if (activeInteraction && activeInteraction.id === currentInteractionId) {
+          activeInteraction.speakingUntil = Math.max(activeInteraction.speakingUntil, Date.now() + chunkEstMs);
+        }
+        if (!hasDispatchedFirstAudio) {
+          hasDispatchedFirstAudio = true;
+          ttsFirstAudioMs = Date.now() - tLlmStart;
+          trace.mark('t6');
+        }
+        broadcastToClients(JSON.stringify({
+          type: 'audio_sentence_chunk',
+          index: sentenceIndex,
+          data: audioChunk.toString('base64'),
+          format: 'audio/mpeg',
+        }));
+        if (sentenceIndex === 0 && firstSentenceEspStream) {
+          firstSentenceEspStream.end(); // já foi tocada em streaming
+        } else {
+          enqueueMp3ForEsp32(audioChunk, currentAbortController.signal);
+        }
+      },
+    });
+  } catch (err) {
+    if (activeInteraction && activeInteraction.id === currentInteractionId) {
+      activeInteraction.isSpeaking = false;
+      activeInteraction.speakingUntil = 0;
+    }
+    lastSpeakerActiveTime = 0;
+    broadcastToClients(JSON.stringify({
+      type: 'voice_status',
+      state: 'idle',
+      message: 'Pronto para ouvir',
+    }));
+    throw err;
+  }
 
   if (currentAbortController.signal.aborted) {
     console.log(`[VoicePipeline] Interação ${currentInteractionId} abortada por nova fala.`);
     return { userInputText, reply: '', ignored: true, aborted: true };
+  }
+
+  if (result.agentResult.textResponse) {
+    evaStore.appendTurn(userInputText, result.agentResult.textResponse);
   }
 
   // 4. Salva o áudio no cache para que a interface web toque instantaneamente (0ms)
@@ -279,12 +884,18 @@ async function processVoiceAudioBuffer(audioBuffer: Buffer, trace: PipelineTrace
   // 5. Calcula duração estimada da fala para o AEC (Cancelamento de Eco)
   const textLen = (result.agentResult.textResponse || '').length;
   const estDurationMs = result.responseAudioBuffer
-    ? Math.max(3500, Math.round((result.responseAudioBuffer.length / 6000 + 1.8) * 1000))
-    : Math.max(3500, Math.round(textLen * 65 + 1800));
+    ? Math.max(2500, Math.round((result.responseAudioBuffer.length / 6000 + 1.2) * 1000))
+    : Math.max(2500, Math.round(textLen * 60 + 1200));
 
   if (activeInteraction && activeInteraction.id === currentInteractionId) {
     activeInteraction.speakingUntil = Date.now() + estDurationMs;
     activeInteraction.isSpeaking = true;
+    const interactionIdToClear = currentInteractionId;
+    setTimeout(() => {
+      if (activeInteraction && activeInteraction.id === interactionIdToClear && Date.now() >= activeInteraction.speakingUntil) {
+        activeInteraction.isSpeaking = false;
+      }
+    }, estDurationMs + 50);
   }
   lastSpeakerActiveTime = Date.now() + estDurationMs;
 
@@ -295,6 +906,32 @@ async function processVoiceAudioBuffer(audioBuffer: Buffer, trace: PipelineTrace
     } catch (e) {}
   }
 
+  // Margem extra de 3s após a fala da EVA para evitar eco acústico do alto-falante no microfone do ESP32
+  lastSpeakerActiveTime = Math.max(lastSpeakerActiveTime, Date.now() + estDurationMs + 3000);
+  lastEvaReplyText = result.agentResult.textResponse || '';
+  lastEvaReplyAt = lastSpeakerActiveTime;
+
+  // Abre janela curta de follow-up (12s após o fim da fala + margem de eco) e renova Modo Conversa se ativo
+  esp32FollowUpUntil = lastSpeakerActiveTime + FOLLOWUP_WINDOW_MS;
+  if (conversationModeUntil > Date.now()) {
+    conversationModeUntil = Math.max(conversationModeUntil, lastSpeakerActiveTime + CONVERSATION_MODE_TIMEOUT_MS);
+  }
+  broadcastSpeechModeState();
+
+  const totalMs = Date.now() - tStart;
+  const totalTtfaMs = ttsFirstAudioMs ? sttMs + ttsFirstAudioMs : totalMs;
+  const latencyReport = {
+    sttMs,
+    llmFirstTokenMs,
+    ttsFirstAudioMs,
+    totalTtfaMs,
+    totalMs,
+  };
+
+  console.log(
+    `[LATÊNCIA] STT=${sttMs}ms | LLM_1º_Token=${llmFirstTokenMs}ms | 1ª_Voz=${totalTtfaMs}ms | Total=${totalMs}ms`
+  );
+
   // 7. Transmite a transcrição e a resposta para todos os clientes conectados via SSE
   broadcastToClients(JSON.stringify({
     type: 'voice_interaction',
@@ -304,6 +941,8 @@ async function processVoiceAudioBuffer(audioBuffer: Buffer, trace: PipelineTrace
     pendingConfirmation: result.agentResult.pendingConfirmation,
     toolExecutions: result.agentResult.toolExecutions,
     telemetry: result.telemetry,
+    latencyReport,
+    audioStreamed: hasDispatchedFirstAudio,
   }));
 
   if (!hasDispatchedFirstAudio) {
@@ -317,14 +956,38 @@ async function processVoiceAudioBuffer(audioBuffer: Buffer, trace: PipelineTrace
     requiresConfirmation: result.agentResult.requiresConfirmation,
     pendingConfirmation: result.agentResult.pendingConfirmation,
     telemetry: result.telemetry,
+    latencyReport,
     hasAudioResponse: !!result.responseAudioBuffer,
+    audioStreamed: hasDispatchedFirstAudio,
     durationMs: estDurationMs,
   };
 }
 
+function scheduleEsp32Reconnect(delayMs = 3000) {
+  if (espReconnectTimer) {
+    clearTimeout(espReconnectTimer);
+  }
+  espReconnectTimer = setTimeout(() => {
+    espReconnectTimer = null;
+    startEsp32Bridge();
+  }, delayMs);
+}
+
 function startEsp32Bridge() {
+  if (espReconnectTimer) {
+    clearTimeout(espReconnectTimer);
+    espReconnectTimer = null;
+  }
   if (espWsClient) {
-    try { espWsClient.close(); } catch {}
+    const oldWs = espWsClient;
+    espWsClient = null;
+    try {
+      oldWs.onopen = null;
+      oldWs.onmessage = null;
+      oldWs.onclose = null;
+      oldWs.onerror = null;
+      oldWs.close();
+    } catch {}
   }
 
   const wsUrl = `ws://${ESP32_IP}/ws`;
@@ -332,8 +995,11 @@ function startEsp32Bridge() {
     const ws = new WebSocket(wsUrl);
 
     ws.onopen = () => {
+      if (espWsClient !== ws) return;
       isEspWsConnected = true;
+      resetEsp32SpeakerFlowControl();
       console.log(`[ESP32 Bridge] Conectado ao hardware em ${wsUrl}`);
+      try { ws.send(JSON.stringify({ cmd: 'dsp', ...audioTuning })); } catch {}
       broadcastToClients(JSON.stringify({ type: 'hw_status', connected: true, ip: ESP32_IP }));
     };
 
@@ -366,6 +1032,29 @@ function startEsp32Bridge() {
       }
 
       const textMsg = String(event.data);
+      if (textMsg.startsWith('{') && textMsg.includes('"type":"flow_control"')) {
+        try {
+          const parsed = JSON.parse(textMsg);
+          if (typeof parsed.free_bytes === 'number') {
+            updateEsp32SpeakerFlowControl(parsed.free_bytes);
+          }
+        } catch {}
+        return;
+      }
+
+      if (textMsg.startsWith('{') && textMsg.includes('"type":"barge_in"')) {
+        // A placa detectou voz do usuário por cima da fala da EVA e já cortou o alto-falante
+        const r = interruptActiveInteraction();
+        bargeInAcceptUntil = Date.now() + 12000;
+        lastSpeakerActiveTime = 0;
+        if (activeInteraction) {
+          activeInteraction.isSpeaking = false;
+          activeInteraction.speakingUntil = 0;
+        }
+        console.log(`[BARGE-IN HW] Usuário falou por cima da EVA${r.wasInterrupted ? ' — resposta interrompida' : ''}. Ouvindo...`);
+        return;
+      }
+
       if (textMsg.startsWith('{') && textMsg.includes('"type":"audio_stream_')) {
         try {
           const parsed = JSON.parse(textMsg);
@@ -420,7 +1109,11 @@ function startEsp32Bridge() {
 
             const pcmData = Buffer.concat(session.chunks);
             const wavAudio = addWavHeader(pcmData, 16000, 1, 16);
-            await processVoiceAudioBuffer(wavAudio, session.trace);
+            // No ESP32 físico (sem AEC em hardware), exige sempre a wake word "Eva" para nunca entrar em loop com o próprio eco
+            await processVoiceAudioBuffer(wavAudio, session.trace, {
+              wakeWordRequired: true,
+              source: 'esp32',
+            });
             return;
           }
         } catch (err) {
@@ -432,9 +1125,10 @@ function startEsp32Bridge() {
     };
 
     ws.onclose = () => {
+      if (espWsClient !== ws) return;
       isEspWsConnected = false;
       broadcastToClients(JSON.stringify({ type: 'hw_status', connected: false, ip: ESP32_IP }));
-      setTimeout(startEsp32Bridge, 3000);
+      scheduleEsp32Reconnect(3000);
     };
 
     ws.onerror = () => {
@@ -443,7 +1137,7 @@ function startEsp32Bridge() {
 
     espWsClient = ws;
   } catch (err) {
-    setTimeout(startEsp32Bridge, 4000);
+    scheduleEsp32Reconnect(4000);
   }
 }
 
@@ -495,6 +1189,922 @@ const server = http.createServer(async (req, res) => {
   }
 
   // =========================================================================
+  // API: Reconexão Única da Ponte ESP32 (/api/esp32/reconnect)
+  // =========================================================================
+  if (pathname === '/api/esp32/reconnect' && req.method === 'POST') {
+    try {
+      const rawBody = await parseBody(req);
+      const body = rawBody.length > 0 ? JSON.parse(rawBody.toString('utf8')) : {};
+      const requestedIp = String(body.ip || '').trim();
+      if (requestedIp && /^[0-9]{1,3}(\.[0-9]{1,3}){3}$/.test(requestedIp)) {
+        if (requestedIp !== ESP32_IP) {
+          ESP32_IP = requestedIp;
+          try {
+            const envPath = path.join(__dirname, '..', '.env');
+            if (fs.existsSync(envPath)) {
+              const envText = fs.readFileSync(envPath, 'utf8');
+              const updated = /^ESP32_IP=/m.test(envText)
+                ? envText.replace(/^ESP32_IP=.*$/m, `ESP32_IP=${ESP32_IP}`)
+                : `${envText.trimEnd()}\nESP32_IP=${ESP32_IP}\n`;
+              fs.writeFileSync(envPath, updated, 'utf8');
+            }
+          } catch {}
+        }
+      }
+      isEspWsConnected = false;
+      startEsp32Bridge();
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ success: true, ip: ESP32_IP, reconnecting: true }));
+    } catch (err: any) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err?.message || 'Erro ao reconectar ESP32' }));
+    }
+    return;
+  }
+
+  // =========================================================================
+  // API: Controle de Escuta Longa & Modo Conversa (/api/esp32/listen-mode)
+  // =========================================================================
+  if (pathname === '/api/esp32/listen-mode' && req.method === 'GET') {
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify(getSpeechModeState()));
+    return;
+  }
+
+  if (pathname === '/api/esp32/listen-mode' && req.method === 'POST') {
+    try {
+      const rawBody = await parseBody(req);
+      const body = rawBody.length > 0 ? JSON.parse(rawBody.toString('utf8')) : {};
+      const action = String(body.action || '');
+      if (action === 'start_long') {
+        startLongListenSession('', new PipelineTrace(`api_long_${Date.now()}`), 0, Date.now());
+        if (body.speakAck !== false) void speakQuickFeedback('Pode falar.');
+      } else if (action === 'commit_long') {
+        void commitLongListen('api_commit');
+      } else if (action === 'cancel_long') {
+        cancelLongListen(body.speakAck !== false);
+      } else if (action === 'start_conversation') {
+        conversationModeUntil = Date.now() + CONVERSATION_MODE_TIMEOUT_MS;
+        broadcastSpeechModeState();
+        if (body.speakAck !== false) void speakQuickFeedback('Modo conversa ativado.');
+      } else if (action === 'stop_conversation') {
+        conversationModeUntil = 0;
+        esp32FollowUpUntil = 0;
+        broadcastSpeechModeState();
+        if (body.speakAck !== false) void speakQuickFeedback('Modo conversa encerrado.');
+      } else {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ error: 'Ação inválida. Use start_long, commit_long, cancel_long, start_conversation ou stop_conversation.' }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ success: true, state: getSpeechModeState() }));
+    } catch (err: any) {
+      res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ error: err?.message || 'Erro ao alterar modo de escuta' }));
+    }
+    return;
+  }
+
+  // =========================================================================
+  // API: Volume e Teste Direto do Alto-Falante ESP32 (/api/esp32/volume & /api/esp32/speaker-test)
+  // =========================================================================
+  if (pathname === '/api/esp32/tuning' && req.method === 'GET') {
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify({ tuning: audioTuning, defaults: AUDIO_TUNING_DEFAULTS, limits: AUDIO_TUNING_LIMITS, connected: isEspWsConnected }));
+    return;
+  }
+
+  if (pathname === '/api/esp32/tuning' && req.method === 'POST') {
+    try {
+      const rawBody = await parseBody(req);
+      const body = rawBody.length > 0 ? JSON.parse(rawBody.toString('utf8')) : {};
+      audioTuning = body.reset ? { ...AUDIO_TUNING_DEFAULTS } : sanitizeAudioTuning(body, audioTuning);
+      saveAudioTuning();
+      const sent = !!(espWsClient && isEspWsConnected);
+      if (sent) espWsClient.send(JSON.stringify({ cmd: 'dsp', ...audioTuning }));
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ success: true, tuning: audioTuning, sentToEsp: sent }));
+    } catch (err: any) {
+      res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ error: err?.message || 'Erro ao aplicar ajustes' }));
+    }
+    return;
+  }
+
+  if (pathname === '/api/esp32/volume' && req.method === 'POST') {
+    try {
+      const rawBody = await parseBody(req);
+      const body = rawBody.length > 0 ? JSON.parse(rawBody.toString('utf8')) : {};
+      const gain = Math.max(0.05, Math.min(0.85, Number(body.gain ?? 0.22)));
+      if (!espWsClient || !isEspWsConnected) {
+        res.writeHead(503, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ error: 'ESP32 desconectado', ip: ESP32_IP }));
+        return;
+      }
+      espWsClient.send(JSON.stringify({ cmd: 'volume', gain }));
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ success: true, gain }));
+    } catch (err: any) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err?.message || 'Erro ao ajustar volume' }));
+    }
+    return;
+  }
+
+  if (pathname === '/api/esp32/speaker-test' && req.method === 'POST') {
+    try {
+      const rawBody = await parseBody(req);
+      const body = rawBody.length > 0 ? JSON.parse(rawBody.toString('utf8')) : {};
+      if (!espWsClient || !isEspWsConnected) {
+        res.writeHead(503, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ error: 'ESP32 desconectado', ip: ESP32_IP }));
+        return;
+      }
+      if (body.gain !== undefined) {
+        const gain = Math.max(0.05, Math.min(0.85, Number(body.gain)));
+        espWsClient.send(JSON.stringify({ cmd: 'volume', gain }));
+      }
+      const mode = String(body.mode || 'tts');
+      if (mode === 'tone') {
+        const freq = Number(body.freq || 440);
+        const durationMs = Math.max(200, Math.min(5000, Number(body.durationMs || 1500)));
+        const pcm = generateTestTonePcm(freq, durationMs, 24000, 0.85);
+        espWsClient.send(JSON.stringify({ cmd: 'speaker', speaking: true, durationMs: durationMs + 500 }));
+        espSpeakerQueue = espSpeakerQueue.then(() => streamPcmToEsp32(espWsClient, pcm, 24000));
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ success: true, mode: 'tone', freq, durationMs }));
+      } else {
+        const text = String(body.text || 'Olá! Teste de áudio limpo no alto-falante da Eva.').trim();
+        const ttsResult = await voicePipeline['ttsOrchestrator'].execute(
+          (tts) => tts.synthesize(text),
+          'ESP32_SPEAKER_TEST'
+        );
+        const mp3 = ttsResult.result.audioBuffer;
+        const estMs = Math.max(2000, Math.round(text.length * 75));
+        espWsClient.send(JSON.stringify({ cmd: 'speaker', speaking: true, durationMs: estMs }));
+        enqueueMp3ForEsp32(mp3);
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ success: true, mode: 'tts', text, bytes: mp3.length }));
+      }
+    } catch (err: any) {
+      res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ error: err?.message || 'Erro no teste de áudio' }));
+    }
+    return;
+  }
+
+  // =========================================================================
+  // API: Login Oficial YouTube / Google OAuth 2.0 (/api/auth/youtube/* & /api/youtube/my/*)
+  // =========================================================================
+  if (pathname === '/api/auth/youtube/status' && req.method === 'GET') {
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify(youtubeOAuth.getStatus()));
+    return;
+  }
+
+  if (pathname === '/api/auth/youtube/config' && req.method === 'POST') {
+    try {
+      const rawBody = await parseBody(req);
+      const body = JSON.parse(rawBody.toString('utf8') || '{}');
+      const status = youtubeOAuth.saveClientCredentials(String(body.clientId || ''), String(body.clientSecret || ''));
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ success: true, status }));
+    } catch (err: any) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err?.message || 'Erro ao salvar credenciais Google OAuth' }));
+    }
+    return;
+  }
+
+  if (pathname === '/api/auth/youtube/start' && req.method === 'GET') {
+    try {
+      const authUrl = youtubeOAuth.createAuthUrl();
+      res.writeHead(302, { Location: authUrl });
+      res.end();
+    } catch (err: any) {
+      res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(`<html><body style="font-family:sans-serif;background:#0b0f14;color:#f1f5f9;padding:32px;"><h2>Configuração necessária</h2><p>${String(err?.message || 'Configure Client ID e Client Secret na aba Mídia → Minha Conta YT.')}</p><a href="/" style="color:#38bdf8;">Voltar para a EVA</a></body></html>`);
+    }
+    return;
+  }
+
+  if (pathname === '/api/auth/youtube/callback' && req.method === 'GET') {
+    const reqUrl = new URL(req.url || '/', `http://localhost:${PORT}`);
+    const code = reqUrl.searchParams.get('code') || '';
+    const state = reqUrl.searchParams.get('state') || '';
+    const oauthErr = reqUrl.searchParams.get('error') || '';
+
+    if (oauthErr || !code) {
+      res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(`<html><body style="font-family:sans-serif;background:#0b0f14;color:#f1f5f9;padding:32px;"><h2>Login cancelado</h2><p>${oauthErr || 'Código OAuth não recebido.'}</p><script>setTimeout(()=>window.close(),2200);</script></body></html>`);
+      return;
+    }
+
+    try {
+      const status = await youtubeOAuth.handleCallback(code, state);
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(`<html><body style="font-family:sans-serif;background:#0b0f14;color:#f1f5f9;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;"><div style="text-align:center;"><h2>✓ Conta YouTube conectada!</h2><p style="color:#94a3b8;">${status.account?.name || 'YouTube'} vinculado localmente à EVA.</p><p style="font-size:13px;color:#64748b;">Esta janela fechará automaticamente...</p></div><script>if(window.opener){window.opener.postMessage({type:'eva_yt_auth_ok'},'*');setTimeout(()=>window.close(),1000);}else{setTimeout(()=>window.location.href='/',1000);}</script></body></html>`);
+    } catch (err: any) {
+      res.writeHead(500, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(`<html><body style="font-family:sans-serif;background:#0b0f14;color:#f1f5f9;padding:32px;"><h2>Erro ao conectar YouTube</h2><p>${String(err?.message || err)}</p><a href="/" style="color:#38bdf8;">Voltar para a EVA</a></body></html>`);
+    }
+    return;
+  }
+
+  if (pathname === '/api/auth/youtube/disconnect' && req.method === 'POST') {
+    const status = youtubeOAuth.disconnect();
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify({ success: true, status }));
+    return;
+  }
+
+  if (pathname === '/api/youtube/my/overview' && req.method === 'GET') {
+    try {
+      const overview = await youtubeOAuth.getMyOverview();
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify(overview));
+    } catch (err: any) {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err?.message || 'Conta YouTube não conectada.' }));
+    }
+    return;
+  }
+
+  if (pathname === '/api/youtube/my/playlist' && req.method === 'GET') {
+    try {
+      const id = (new URL(req.url || '/', 'http://localhost').searchParams.get('id') || '').trim();
+      if (!id) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Informe o parâmetro "id" da playlist.' }));
+        return;
+      }
+      const tracks = await youtubeOAuth.getPlaylistTracks(id, 30);
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ id, tracks }));
+    } catch (err: any) {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err?.message || 'Erro ao carregar playlist.' }));
+    }
+    return;
+  }
+
+  if (pathname === '/api/youtube/my/channel' && req.method === 'GET') {
+    try {
+      const id = (new URL(req.url || '/', 'http://localhost').searchParams.get('id') || '').trim();
+      if (!id) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Informe o parâmetro "id" do canal.' }));
+        return;
+      }
+      const data = await youtubeOAuth.getChannelUploads(id, 15);
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify(data));
+    } catch (err: any) {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err?.message || 'Erro ao carregar canal inscrito.' }));
+    }
+    return;
+  }
+
+  // =========================================================================
+  // API: Player de Mídia YouTube Pro (/api/media/status, /search, /play, /control, /favorites)
+  // =========================================================================
+  if (pathname === '/api/media/status' && req.method === 'GET') {
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(
+      JSON.stringify({
+        ...mediaController.getSnapshot(),
+        favorites: actionsStore.listFavorites(),
+        library: actionsStore.getMediaLibrarySnapshot(),
+      })
+    );
+    return;
+  }
+
+  if (pathname === '/api/media/library' && req.method === 'GET') {
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify(actionsStore.getMediaLibrarySnapshot()));
+    return;
+  }
+
+  if (pathname === '/api/media/channel' && req.method === 'GET') {
+    try {
+      const name = (new URL(req.url || '/', 'http://localhost').searchParams.get('name') || '').trim();
+      if (!name) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Informe o nome do canal/artista ("name")' }));
+        return;
+      }
+      const results = await searchYouTubeVideos(name, 10);
+      const thumb = results[0]?.thumbnail || '';
+      const following = actionsStore.listChannels().some((c) => c.name.toLowerCase() === name.toLowerCase());
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ name, thumbnail: thumb, following, tracks: results }));
+    } catch (err: any) {
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err?.message || 'Erro ao carregar canal' }));
+    }
+    return;
+  }
+
+  if (pathname === '/api/media/play-batch' && req.method === 'POST') {
+    try {
+      const rawBody = await parseBody(req);
+      const body = JSON.parse(rawBody.toString('utf8') || '{}');
+      const tracks = Array.isArray(body.tracks) ? body.tracks.filter((t: any) => t?.videoId) : [];
+      if (tracks.length === 0) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Lista de faixas vazia.' }));
+        return;
+      }
+      const snapshot = mediaController.playBatch(tracks);
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ success: true, ...snapshot }));
+    } catch (err: any) {
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err?.message || 'Erro ao tocar lista' }));
+    }
+    return;
+  }
+
+  if (pathname === '/api/media/channels/toggle' && req.method === 'POST') {
+    try {
+      const rawBody = await parseBody(req);
+      const body = JSON.parse(rawBody.toString('utf8') || '{}');
+      const resToggle = actionsStore.toggleChannel(String(body.name || ''), String(body.thumbnail || ''), String(body.category || 'Artista / Canal'));
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ success: true, ...resToggle, library: actionsStore.getMediaLibrarySnapshot() }));
+    } catch (err: any) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err?.message || 'Erro ao seguir canal' }));
+    }
+    return;
+  }
+
+  if (pathname === '/api/media/playlists' && req.method === 'POST') {
+    try {
+      const rawBody = await parseBody(req);
+      const body = JSON.parse(rawBody.toString('utf8') || '{}');
+      const playlist = actionsStore.createPlaylist(String(body.nome || ''));
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ success: true, playlist, library: actionsStore.getMediaLibrarySnapshot() }));
+    } catch (err: any) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err?.message || 'Erro ao criar playlist' }));
+    }
+    return;
+  }
+
+  if (pathname === '/api/media/playlists' && req.method === 'DELETE') {
+    try {
+      const rawBody = await parseBody(req);
+      const body = JSON.parse(rawBody.toString('utf8') || '{}');
+      const deleted = actionsStore.deletePlaylist(String(body.id || ''));
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ success: deleted, library: actionsStore.getMediaLibrarySnapshot() }));
+    } catch (err: any) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err?.message || 'Erro ao excluir playlist' }));
+    }
+    return;
+  }
+
+  if (pathname === '/api/media/playlists/track' && req.method === 'POST') {
+    try {
+      const rawBody = await parseBody(req);
+      const body = JSON.parse(rawBody.toString('utf8') || '{}');
+      const playlists = actionsStore.addTrackToPlaylist(String(body.playlistId || ''), body.track);
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ success: true, playlists, library: actionsStore.getMediaLibrarySnapshot() }));
+    } catch (err: any) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err?.message || 'Erro ao adicionar faixa na playlist' }));
+    }
+    return;
+  }
+
+  if (pathname === '/api/media/playlists/track' && req.method === 'DELETE') {
+    try {
+      const rawBody = await parseBody(req);
+      const body = JSON.parse(rawBody.toString('utf8') || '{}');
+      const playlists = actionsStore.removeTrackFromPlaylist(String(body.playlistId || ''), String(body.videoId || ''));
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ success: true, playlists, library: actionsStore.getMediaLibrarySnapshot() }));
+    } catch (err: any) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err?.message || 'Erro ao remover faixa da playlist' }));
+    }
+    return;
+  }
+
+  if (pathname === '/api/media/import-playlist' && req.method === 'POST') {
+    try {
+      const rawBody = await parseBody(req);
+      const body = JSON.parse(rawBody.toString('utf8') || '{}');
+      const urlOrId = String(body.url || body.listId || '').trim();
+      const autoPlay = Boolean(body.play);
+      const imported = await fetchYouTubePlaylistByUrl(urlOrId);
+      if (imported.tracks.length === 0) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Nenhuma faixa pública encontrada nesta playlist (verifique se ela está Pública ou Não listada).' }));
+        return;
+      }
+      const pl = actionsStore.createPlaylist(body.nome ? String(body.nome) : imported.title);
+      for (const tr of imported.tracks) {
+        actionsStore.addTrackToPlaylist(pl.id, tr);
+      }
+      if (autoPlay) {
+        mediaController.playBatch(imported.tracks);
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(
+        JSON.stringify({
+          success: true,
+          playlistName: pl.nome,
+          importedCount: imported.tracks.length,
+          library: actionsStore.getMediaLibrarySnapshot(),
+        })
+      );
+    } catch (err: any) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err?.message || 'Erro ao importar playlist do YouTube.' }));
+    }
+    return;
+  }
+
+  if (pathname === '/api/media/import-channels' && req.method === 'POST') {
+    try {
+      const rawBody = await parseBody(req);
+      const body = JSON.parse(rawBody.toString('utf8') || '{}');
+      const rawNames: string[] = Array.isArray(body.channels) ? body.channels : [];
+      const existingLower = new Set(actionsStore.listChannels().map((c) => c.name.toLowerCase()));
+      let added = 0;
+      for (const raw of rawNames) {
+        const clean = String(raw || '').trim();
+        if (!clean || clean.length < 2) continue;
+        if (!existingLower.has(clean.toLowerCase())) {
+          actionsStore.toggleChannel(clean, '', 'Inscrição YouTube');
+          existingLower.add(clean.toLowerCase());
+          added++;
+        }
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ success: true, added, library: actionsStore.getMediaLibrarySnapshot() }));
+    } catch (err: any) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err?.message || 'Erro ao importar canais.' }));
+    }
+    return;
+  }
+
+  if (pathname === '/api/media/history' && req.method === 'DELETE') {
+    actionsStore.clearMediaHistory();
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify({ success: true, library: actionsStore.getMediaLibrarySnapshot() }));
+    return;
+  }
+
+  if (pathname === '/api/media/search' && req.method === 'GET') {
+    try {
+      const q = (new URL(req.url || '/', 'http://localhost').searchParams.get('q') || '').trim();
+      if (!q) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Informe o parâmetro "q"' }));
+        return;
+      }
+      const results = await searchYouTubeVideos(q, 6);
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ results }));
+    } catch (err: any) {
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err?.message || 'Erro ao pesquisar no YouTube' }));
+    }
+    return;
+  }
+
+  if (pathname === '/api/media/play' && req.method === 'POST') {
+    try {
+      const rawBody = await parseBody(req);
+      const body = JSON.parse(rawBody.toString('utf8') || '{}');
+      const mode = body.mode === 'fila' ? 'fila' : 'agora';
+
+      let pickedTrack = body.track && body.track.videoId ? body.track : null;
+
+      if (!pickedTrack) {
+        const query = String(body.query || '').trim();
+        if (!query) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Informe o campo "query" ou "track"' }));
+          return;
+        }
+        const results = await searchYouTubeVideos(query, 6);
+        if (results.length === 0) {
+          res.writeHead(404, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Nenhum resultado encontrado no YouTube' }));
+          return;
+        }
+        const ordered = [
+          ...results.filter((v) => v.seconds >= 60),
+          ...results.filter((v) => v.seconds < 60),
+        ];
+        pickedTrack = {
+          ...ordered[0],
+          fallbackVideoIds: ordered.slice(1, 5).map((v) => v.videoId),
+        };
+      }
+
+      const snapshot = mode === 'fila'
+        ? mediaController.enqueue(pickedTrack).snapshot
+        : mediaController.playNow(pickedTrack);
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ success: true, track: pickedTrack, ...snapshot, favorites: actionsStore.listFavorites() }));
+    } catch (err: any) {
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err?.message || 'Erro ao buscar no YouTube' }));
+    }
+    return;
+  }
+
+  if (pathname === '/api/media/favorites/toggle' && req.method === 'POST') {
+    try {
+      const rawBody = await parseBody(req);
+      const body = JSON.parse(rawBody.toString('utf8') || '{}');
+      const track = body.track || mediaController.getSnapshot().currentTrack;
+      if (!track || !track.videoId) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Nenhuma faixa selecionada para favoritar.' }));
+        return;
+      }
+      const result = actionsStore.toggleFavorite(track);
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ success: true, ...result }));
+    } catch (err: any) {
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err?.message || 'Erro ao favoritar faixa' }));
+    }
+    return;
+  }
+
+  if (pathname === '/api/media/control' && req.method === 'POST') {
+    try {
+      const rawBody = await parseBody(req);
+      const body = JSON.parse(rawBody.toString('utf8') || '{}');
+      const action = String(body.action || '');
+      let snapshot = mediaController.getSnapshot();
+
+      if (action === 'pause') snapshot = mediaController.pause();
+      else if (action === 'resume') snapshot = mediaController.resume();
+      else if (action === 'stop') snapshot = mediaController.stop();
+      else if (action === 'next') {
+        const prevTrack = snapshot.currentTrack;
+        const recentIds = new Set(mediaController.getRecentVideoIds());
+        if (snapshot.queue.length > 0) {
+          snapshot = mediaController.next().snapshot;
+        } else if (snapshot.radioMode && prevTrack) {
+          // Auto-Rádio contínuo: busca música relacionada do mesmo artista/vibe sem repetir
+          try {
+            const seed = prevTrack.author && prevTrack.author !== 'YouTube'
+              ? `${prevTrack.author} best songs`
+              : `${prevTrack.title} similar music`;
+            const related = await searchYouTubeVideos(seed, 8);
+            const candidates = related.filter((v) => !recentIds.has(v.videoId) && v.seconds >= 60);
+            if (candidates.length > 0) {
+              const radioTrack = {
+                ...candidates[0],
+                fallbackVideoIds: candidates.slice(1, 4).map((v) => v.videoId),
+              };
+              snapshot = mediaController.playNow(radioTrack);
+              console.log(`[RÁDIO AUTO] 📻 Próxima faixa selecionada: "${radioTrack.title}" (${radioTrack.author})`);
+            } else {
+              snapshot = mediaController.next().snapshot;
+            }
+          } catch {
+            snapshot = mediaController.next().snapshot;
+          }
+        } else {
+          snapshot = mediaController.next().snapshot;
+        }
+      } else if (action === 'previous') snapshot = mediaController.previous().snapshot;
+      else if (action === 'volume') snapshot = mediaController.setVolume(Number(body.value ?? 75));
+      else if (action === 'seek') snapshot = mediaController.seekRelative(Number(body.value ?? 15));
+      else if (action === 'seek_to') snapshot = mediaController.seekTo(Number(body.value ?? 0));
+      else if (action === 'radio') snapshot = mediaController.setRadioMode(Boolean(body.value));
+      else if (action === 'shuffle') snapshot = mediaController.setShuffleMode(Boolean(body.value));
+      else if (action === 'repeat') snapshot = mediaController.cycleRepeatMode(body.value);
+      else if (action === 'queue_reorder') snapshot = mediaController.reorderQueue(Number(body.from), Number(body.to));
+      else if (action === 'queue_remove') snapshot = mediaController.removeFromQueue(Number(body.index));
+      else if (action === 'queue_play_index') snapshot = mediaController.playQueueIndex(Number(body.index)).snapshot;
+      else if (action === 'queue_clear') snapshot = mediaController.clearQueue();
+
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ success: true, ...snapshot, favorites: actionsStore.listFavorites() }));
+    } catch (err: any) {
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err?.message || 'Erro ao controlar mídia' }));
+    }
+    return;
+  }
+
+  // =========================================================================
+  // API: Contatos Locais, Ligações & Compras em Apps (/api/actions)
+  // =========================================================================
+  if (pathname === '/api/actions' && req.method === 'GET') {
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify(actionsStore.getSnapshot()));
+    return;
+  }
+
+  if (pathname === '/api/actions/contacts' && req.method === 'POST') {
+    try {
+      const rawBody = await parseBody(req);
+      const body = JSON.parse(rawBody.toString('utf8') || '{}');
+      const contact = actionsStore.upsertContact({
+        nome: String(body.nome || ''),
+        telefone: String(body.telefone || ''),
+        apelido: body.apelido ? String(body.apelido) : '',
+        categoria: body.categoria ? String(body.categoria) : 'Pessoal',
+        whatsapp: body.whatsapp !== false,
+      });
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ success: true, contact, snapshot: actionsStore.getSnapshot() }));
+    } catch (err: any) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err?.message || 'Erro ao salvar contato' }));
+    }
+    return;
+  }
+
+  if (pathname === '/api/actions/contacts' && req.method === 'DELETE') {
+    try {
+      const rawBody = await parseBody(req);
+      const body = JSON.parse(rawBody.toString('utf8') || '{}');
+      const removed = actionsStore.removeContact(String(body.id || body.nome || ''));
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ success: !!removed, removed, snapshot: actionsStore.getSnapshot() }));
+    } catch (err: any) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err?.message || 'Erro ao remover contato' }));
+    }
+    return;
+  }
+
+  if (pathname === '/api/actions/call' && req.method === 'POST') {
+    try {
+      const rawBody = await parseBody(req);
+      const body = JSON.parse(rawBody.toString('utf8') || '{}');
+      const result = await realizarLigacaoTool.execute(
+        {
+          destinatario: String(body.destinatario || ''),
+          canal: body.canal || 'auto',
+          mensagemWhatsapp: body.mensagemWhatsapp ? String(body.mensagemWhatsapp) : undefined,
+        },
+        { interactionId: `ui_call_${Date.now()}`, timestamp: new Date(), confirmed: true }
+      );
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ ...result, snapshot: actionsStore.getSnapshot() }));
+    } catch (err: any) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err?.message || 'Erro ao iniciar ligação' }));
+    }
+    return;
+  }
+
+  if (pathname === '/api/actions/shop' && req.method === 'POST') {
+    try {
+      const rawBody = await parseBody(req);
+      const body = JSON.parse(rawBody.toString('utf8') || '{}');
+      const result = await acionarCompraAppTool.execute(
+        {
+          produto: String(body.produto || ''),
+          app: body.app ? (resolveShoppingApp(String(body.app)).id as any) : undefined,
+          quantidade: body.quantidade ? String(body.quantidade) : undefined,
+          observacao: body.observacao ? String(body.observacao) : undefined,
+        },
+        { interactionId: `ui_shop_${Date.now()}`, timestamp: new Date(), confirmed: true }
+      );
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ ...result, snapshot: actionsStore.getSnapshot() }));
+    } catch (err: any) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err?.message || 'Erro ao acionar compra no app' }));
+    }
+    return;
+  }
+
+  // =========================================================================
+  // API: Memória Persistente e Lembretes (/api/memory)
+  // =========================================================================
+  if (pathname === '/api/memory' && req.method === 'GET') {
+    const stats = evaStore.getMemoryStats();
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(
+      JSON.stringify({
+        facts: evaStore.getFacts(),
+        reminders: evaStore.listReminders(true),
+        historyCount: stats.activeMessages,
+        stats,
+        blocks: evaStore.listCompactedBlocks(20),
+      })
+    );
+    return;
+  }
+
+  if (pathname === '/api/memory/compact' && req.method === 'POST') {
+    try {
+      const rawBody = await parseBody(req);
+      const body = rawBody.length > 0 ? JSON.parse(rawBody.toString('utf8')) : {};
+      const keepRecent = typeof body.keepRecent === 'number' ? body.keepRecent : 6;
+      const block = evaStore.compactNow(keepRecent);
+      const stats = evaStore.getMemoryStats();
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ success: true, compacted: !!block, block, stats }));
+    } catch (err: any) {
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err?.message || 'Erro ao compactar memória' }));
+    }
+    return;
+  }
+
+  if (pathname === '/api/memory/search' && req.method === 'GET') {
+    const q = (urlObj.searchParams.get('q') || '').trim();
+    const limit = Number(urlObj.searchParams.get('limit') || '8');
+    const result = evaStore.searchMemory(q, Number.isFinite(limit) ? limit : 8, false);
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify(result));
+    return;
+  }
+
+  if (pathname === '/api/memory/block' && req.method === 'GET') {
+    const id = Number(urlObj.searchParams.get('id') || '0');
+    if (!Number.isInteger(id) || id <= 0) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'ID do bloco inválido' }));
+      return;
+    }
+    const expanded = evaStore.expandBlock(id);
+    if (!expanded.block) {
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Bloco não encontrado' }));
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify(expanded));
+    return;
+  }
+
+  if (pathname === '/api/memory/history' && req.method === 'DELETE') {
+    const includeAll = urlObj.searchParams.get('all') === 'true';
+    evaStore.clearHistory(includeAll);
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify({ success: true, clearedArchive: includeAll }));
+    return;
+  }
+
+  // =========================================================================
+  // API: Organização Pessoal (Eventos, Despertadores, Cronômetros, Tarefas, Compras, Contas)
+  // =========================================================================
+  if (pathname === '/api/life' && req.method === 'GET') {
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify(lifeOsStore.getSnapshot()));
+    return;
+  }
+
+  if (pathname.startsWith('/api/life/')) {
+    try {
+      const sub = pathname.slice('/api/life/'.length);
+      const idParam = urlObj.searchParams.get('id') || '';
+      const rawBody = req.method === 'POST' ? await parseBody(req) : Buffer.alloc(0);
+      const body = rawBody.length > 0 ? JSON.parse(rawBody.toString('utf8')) : {};
+
+      if (sub === 'events' && req.method === 'POST') {
+        if (!body.titulo) throw new Error('Informe o título do evento');
+        const event = lifeOsStore.addEvent(body);
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ success: true, event }));
+        return;
+      }
+      if (sub === 'events' && req.method === 'DELETE') {
+        const ok = lifeOsStore.deleteEvent(idParam);
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ success: ok }));
+        return;
+      }
+
+      if (sub === 'alarms' && req.method === 'POST') {
+        if (!body.horario) throw new Error('Informe o horário do despertador');
+        const alarm = lifeOsStore.addAlarm(body);
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ success: true, alarm }));
+        return;
+      }
+      if (sub === 'alarms/toggle' && req.method === 'POST') {
+        const alarm = lifeOsStore.toggleAlarm(body.id || '', body.ativo);
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ success: !!alarm, alarm }));
+        return;
+      }
+      if (sub === 'alarms' && req.method === 'DELETE') {
+        const ok = lifeOsStore.deleteAlarm(idParam);
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ success: ok }));
+        return;
+      }
+
+      if (sub === 'timers' && req.method === 'POST') {
+        const ms = typeof body.duracaoMs === 'number' ? body.duracaoMs : parseDurationMs(String(body.duracao || ''));
+        if (ms < 1000) throw new Error('Informe uma duração válida (ex: 5 minutos ou 30 segundos)');
+        const timer = lifeOsStore.startTimer(ms, body.rotulo || 'Cronômetro');
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ success: true, timer }));
+        return;
+      }
+      if (sub === 'timers/control' && req.method === 'POST') {
+        const timer = lifeOsStore.controlTimer(body.id, body.action || 'cancelar');
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ success: !!timer, timer }));
+        return;
+      }
+      if (sub === 'timers' && req.method === 'DELETE') {
+        const ok = lifeOsStore.deleteTimer(idParam);
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ success: ok }));
+        return;
+      }
+
+      if (sub === 'tasks' && req.method === 'POST') {
+        if (!body.titulo) throw new Error('Informe a tarefa');
+        const task = lifeOsStore.addTask(body.titulo, body.prioridade || 'media');
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ success: true, task }));
+        return;
+      }
+      if (sub === 'tasks/toggle' && req.method === 'POST') {
+        const task = lifeOsStore.checkTask(body.id || body.titulo || '', body.concluida);
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ success: !!task, task }));
+        return;
+      }
+      if (sub === 'tasks' && req.method === 'DELETE') {
+        const ok = lifeOsStore.deleteTask(idParam);
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ success: ok }));
+        return;
+      }
+
+      if (sub === 'shopping' && req.method === 'POST') {
+        if (!body.item) throw new Error('Informe o item da lista de compras');
+        const item = lifeOsStore.addShoppingItem(body.item, body.quantidade || '1', body.categoria || 'Mercado');
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ success: true, item }));
+        return;
+      }
+      if (sub === 'shopping/toggle' && req.method === 'POST') {
+        const item = lifeOsStore.toggleShoppingItem(body.id || body.item || '', body.comprado);
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ success: !!item, item }));
+        return;
+      }
+      if (sub === 'shopping/clear-bought' && req.method === 'POST') {
+        const removed = lifeOsStore.clearBoughtShoppingItems();
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ success: true, removed }));
+        return;
+      }
+      if (sub === 'shopping' && req.method === 'DELETE') {
+        const ok = lifeOsStore.deleteShoppingItem(idParam);
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ success: ok }));
+        return;
+      }
+
+      if (sub === 'bills' && req.method === 'POST') {
+        if (!body.nome || !body.vencimento) throw new Error('Informe o nome e a data de vencimento da conta');
+        const bill = lifeOsStore.addBill(body);
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ success: true, bill }));
+        return;
+      }
+      if (sub === 'bills/pay' && req.method === 'POST') {
+        const result = lifeOsStore.payBill(body.id || body.nome || '');
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ success: !!result, ...result }));
+        return;
+      }
+      if (sub === 'bills' && req.method === 'DELETE') {
+        const ok = lifeOsStore.deleteBill(idParam);
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ success: ok }));
+        return;
+      }
+    } catch (err: any) {
+      res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ error: err?.message || 'Erro no módulo de organização' }));
+      return;
+    }
+  }
+
+  // =========================================================================
   // API: Status e Saúde do Sistema
   // =========================================================================
   if (pathname === '/api/status' && req.method === 'GET') {
@@ -503,8 +2113,11 @@ const server = http.createServer(async (req, res) => {
       JSON.stringify({
         status: 'online',
         agent: 'EVA Agent Engine v0.1.0',
-        groqConfigured: !!GROQ_API_KEY,
-        geminiConfigured: !!GEMINI_API_KEY,
+        groqConfigured: GROQ_API_KEYS.length > 0,
+        groqKeysCount: GROQ_API_KEYS.length,
+        geminiConfigured: GEMINI_API_KEYS.length > 0,
+        geminiKeysCount: GEMINI_API_KEYS.length,
+        deepgramKeysCount: DEEPGRAM_API_KEYS.length,
         model: GROQ_MODEL,
         uptime: process.uptime(),
       })
@@ -569,9 +2182,13 @@ const server = http.createServer(async (req, res) => {
       const rawBody = await parseBody(req);
       const body = JSON.parse(rawBody.toString('utf8') || '{}');
       const message: string = body.message || '';
-      const history: ChatMessage[] = Array.isArray(body.history) ? body.history : [];
+      const history: ChatMessage[] =
+        Array.isArray(body.history) && body.history.length > 0
+          ? body.history
+          : evaStore.getConversationHistory();
       const confirmed: boolean | undefined = body.confirmed;
       const pendingConfirmation: ConfirmationRequest | undefined = body.pendingConfirmation;
+      const streamAudio: boolean = !!body.streamAudio;
 
       if (!message && !confirmed) {
         res.writeHead(400, { 'Content-Type': 'application/json' });
@@ -585,7 +2202,9 @@ const server = http.createServer(async (req, res) => {
       );
       const isEvaCommand = hasEvaWakeWord(message);
 
-      let interruption = { wasInterrupted: false, previousPrompt: undefined as string | undefined, partialReply: undefined as string | undefined };
+      let interruption: { wasInterrupted: boolean; previousPrompt?: string; partialReply?: string } = {
+        wasInterrupted: false,
+      };
       if (isSpeakingNow || isEvaCommand) {
         interruption = interruptActiveInteraction(message);
       }
@@ -601,26 +2220,77 @@ const server = http.createServer(async (req, res) => {
         speakingUntil: Date.now() + 4000,
       };
 
+      const tChatStart = Date.now();
+      let llmFirstTokenMs = 0;
+      let ttsFirstAudioMs = 0;
+      let hasDispatchedFirstAudio = false;
+
+      const handleSentenceAudio = streamAudio
+        ? (audioChunk: Buffer, sentenceIndex: number) => {
+            if (chatAbortController.signal.aborted) return;
+            if (!hasDispatchedFirstAudio) {
+              hasDispatchedFirstAudio = true;
+              ttsFirstAudioMs = Date.now() - tChatStart;
+            }
+            broadcastToClients(
+              JSON.stringify({
+                type: 'audio_sentence_chunk',
+                index: sentenceIndex,
+                data: audioChunk.toString('base64'),
+                format: 'audio/mpeg',
+              })
+            );
+            enqueueMp3ForEsp32(audioChunk, chatAbortController.signal);
+          }
+        : undefined;
+
       let pipelineResult;
       if (confirmed && pendingConfirmation) {
         pipelineResult = await voicePipeline.confirmAction(pendingConfirmation, history, {
-          synthesizeAudio: false,
+          synthesizeAudio: streamAudio,
           abortSignal: chatAbortController.signal,
+          onSentenceAudio: handleSentenceAudio,
         });
       } else {
         pipelineResult = await voicePipeline.processText(message, history, {
-          synthesizeAudio: false,
+          synthesizeAudio: streamAudio,
           abortSignal: chatAbortController.signal,
           interruptedFrom: interruption.wasInterrupted ? {
             previousPrompt: interruption.previousPrompt || '',
             partialResponse: interruption.partialReply || '',
           } : undefined,
           onToken: (token) => {
+            if (!llmFirstTokenMs && token) {
+              llmFirstTokenMs = Date.now() - tChatStart;
+            }
             if (activeInteraction && activeInteraction.id === currentInteractionId) {
               activeInteraction.partialReply += token;
             }
           },
+          onSentenceAudio: handleSentenceAudio,
         });
+      }
+
+      if (message && pipelineResult.agentResult.textResponse) {
+        evaStore.appendTurn(message, pipelineResult.agentResult.textResponse);
+      }
+
+      if (pipelineResult.responseAudioBuffer && pipelineResult.agentResult.textResponse) {
+        setCachedTts(pipelineResult.agentResult.textResponse, pipelineResult.responseAudioBuffer);
+      }
+
+      const totalMs = Date.now() - tChatStart;
+      const latencyReport = {
+        sttMs: 0,
+        llmFirstTokenMs,
+        ttsFirstAudioMs,
+        totalTtfaMs: ttsFirstAudioMs || totalMs,
+        totalMs,
+      };
+      if (streamAudio) {
+        console.log(
+          `[LATÊNCIA CHAT] LLM_1º_Token=${llmFirstTokenMs}ms | 1ª_Voz=${latencyReport.totalTtfaMs}ms | Total=${totalMs}ms`
+        );
       }
 
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -631,6 +2301,8 @@ const server = http.createServer(async (req, res) => {
           pendingConfirmation: pipelineResult.agentResult.pendingConfirmation,
           toolExecutions: pipelineResult.agentResult.toolExecutions,
           telemetry: pipelineResult.telemetry,
+          audioStreamed: hasDispatchedFirstAudio,
+          latencyReport,
         })
       );
     } catch (err: any) {
@@ -708,13 +2380,26 @@ const server = http.createServer(async (req, res) => {
         return;
       }
 
+      const tStt0 = Date.now();
       const sttResult = await voicePipeline['sttOrchestrator'].execute(
         (stt) => stt.transcribe(audioBuffer, { language: 'pt' }),
         'HTTP_STT'
       );
+      const sttMs = Date.now() - tStt0;
 
+      const rawText = (sttResult.result.text || '').trim();
+      if (!rawText || isWhisperNoise(rawText)) {
+        if (rawText) {
+          console.log(`[STT] Descartado como ruído/silêncio (${sttMs}ms): "${rawText}"`);
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ text: '', filtered: true, duration: sttResult.result.durationSeconds, sttMs }));
+        return;
+      }
+
+      console.log(`[STT Ouvido] (${sttMs}ms): "${rawText}"`);
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ text: sttResult.result.text, duration: sttResult.result.durationSeconds }));
+      res.end(JSON.stringify({ text: rawText, duration: sttResult.result.durationSeconds, sttMs }));
     } catch (err: any) {
       console.error('[API /api/transcribe Erro]', err);
       res.writeHead(500, { 'Content-Type': 'application/json' });
@@ -743,12 +2428,18 @@ const server = http.createServer(async (req, res) => {
       const vadElapsed = vadElapsedHeader ? Number(vadElapsedHeader) : 0;
       trace.mark('t0', t1 - vadElapsed);
 
-      // Adiciona cabeçalho WAV caso o hardware tenha enviado PCM bruto
-      if (audioBuffer.length >= 44 && audioBuffer.subarray(0, 4).toString('ascii') !== 'RIFF') {
+      const wakeMode = String(req.headers['x-wake-word-mode'] || 'direct').toLowerCase();
+      const source = String(req.headers['x-voice-source'] || 'http');
+
+      // Adiciona cabeçalho WAV apenas se o hardware enviou PCM bruto (preserva WAV, WebM, Ogg, MP4)
+      if (audioBuffer.length >= 44 && !isContainerAudio(audioBuffer)) {
         audioBuffer = addWavHeader(audioBuffer, 16000, 1, 16);
       }
 
-      const responsePayload = await processVoiceAudioBuffer(audioBuffer, trace);
+      const responsePayload = await processVoiceAudioBuffer(audioBuffer, trace, {
+        wakeWordRequired: wakeMode === 'required',
+        source,
+      });
 
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify(responsePayload));
@@ -785,10 +2476,10 @@ server.listen(PORT, '0.0.0.0', () => {
   console.log(`\n======================================================`);
   console.log(`🚀 EVA Voice Assistant Engine rodando na porta ${PORT}`);
   console.log(`🔗 Interface Web: http://localhost:${PORT}`);
-  console.log(`🤖 Modelo LLM Primário: ${GROQ_MODEL} (Groq)`);
-  console.log(`🛡️ Fallback LLM: ${GEMINI_API_KEY ? 'Ativo (Gemini)' : 'Desativado'}`);
-  console.log(`🎙️ Provedor STT Primário: ${DEEPGRAM_API_KEY ? 'Deepgram Nova-2 (Streaming WS / REST)' : 'Groq Whisper-large-v3-turbo'}`);
-  console.log(`🎙️ Microfone ESP32: ws://192.168.100.87/ws`);
+  console.log(`🤖 Modelo LLM Primário: ${GROQ_MODEL} (Groq — ${GROQ_API_KEYS.length} chave(s))`);
+  console.log(`🛡️ Fallback LLM: ${GEMINI_API_KEYS.length > 0 ? `Ativo (Gemini — ${GEMINI_API_KEYS.length} chave(s))` : 'Desativado'}`);
+  console.log(`🎙️ Provedor STT Primário: ${DEEPGRAM_API_KEYS.length > 0 ? `Deepgram Nova-2 (${DEEPGRAM_API_KEYS.length} chave(s))` : `Groq ${process.env.GROQ_STT_MODEL || 'whisper-large-v3-turbo'}`}`);
+  console.log(`🎙️ Microfone ESP32: ws://${ESP32_IP}/ws`);
   console.log(`======================================================\n`);
 
   // Task 4 (P2): Pré-aquecimento das conexões de rede no boot
@@ -798,4 +2489,49 @@ server.listen(PORT, '0.0.0.0', () => {
   }).catch((err) => {
     console.warn('[Task 4 Pre-Warm] Aviso ao pré-aquecer:', err);
   });
+
+  const speakAlert = async (spokenText: string, tag: string) => {
+    try {
+      const ttsRes = await voicePipeline['ttsOrchestrator'].execute(
+        (tts) => tts.synthesize(spokenText),
+        tag
+      );
+      const audioBuffer = ttsRes.result.audioBuffer;
+      broadcastToClients(
+        JSON.stringify({
+          type: 'audio_sentence_chunk',
+          index: 0,
+          data: audioBuffer.toString('base64'),
+          format: 'audio/mpeg',
+        })
+      );
+      enqueueMp3ForEsp32(audioBuffer);
+    } catch (err) {
+      console.warn(`[${tag}] Falha ao sintetizar áudio do alerta:`, err);
+    }
+  };
+
+  // Agendador persistente de lembretes com disparo por voz
+  evaStore.startReminderScheduler(async (rem) => {
+    console.log(`[Lembrete Disparado] ⏰ "${rem.texto}" (${rem.quando})`);
+    broadcastToClients(JSON.stringify({ type: 'reminder_triggered', reminder: rem }));
+    await speakAlert(`Lembrete da EVA: ${rem.texto}`, 'Reminder_TTS');
+  });
+
+  // Agendador em tempo real (2s) para Despertadores e Cronômetros locais
+  setInterval(async () => {
+    const dueAlarms = lifeOsStore.checkDueAlarms(new Date());
+    for (const alarm of dueAlarms) {
+      console.log(`[Despertador Disparado] ⏰ ${alarm.horario} — "${alarm.rotulo}"`);
+      broadcastToClients(JSON.stringify({ type: 'alarm_triggered', alarm }));
+      await speakAlert(`Despertador das ${alarm.horario}: ${alarm.rotulo}.`, 'Alarm_TTS');
+    }
+
+    const dueTimers = lifeOsStore.checkDueTimers(new Date());
+    for (const timer of dueTimers) {
+      console.log(`[Cronômetro Finalizado] ⏱️ "${timer.rotulo}"`);
+      broadcastToClients(JSON.stringify({ type: 'timer_triggered', timer }));
+      await speakAlert(`Seu cronômetro ${timer.rotulo} terminou!`, 'Timer_TTS');
+    }
+  }, 2000);
 });

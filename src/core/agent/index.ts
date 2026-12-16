@@ -1,5 +1,6 @@
 import { AgentEngine } from './agent-engine';
 import { FallbackOrchestrator } from '../providers/fallback-orchestrator';
+import { resolveProviderKeys } from '../providers/key-pool';
 import { LLMProvider } from '../providers/types';
 import { GroqLLMProvider } from '../providers/groq/groq-llm';
 import { GeminiLLMProvider } from '../providers/gemini/gemini-llm';
@@ -9,27 +10,59 @@ import { SafetyGate } from '../tools/safety-gate';
 import { CostTracker } from '../instrumentation/cost-tracker';
 
 export interface CreateAgentEngineOptions {
-  groqApiKey: string;
+  groqApiKey?: string | string[];
+  groqApiKeys?: string[];
   groqModel?: string;
-  geminiApiKey?: string;
+  geminiApiKey?: string | string[];
+  geminiApiKeys?: string[];
   geminiModel?: string;
   systemPrompt?: string;
 }
 
 export function createDefaultAgentEngine(options: CreateAgentEngineOptions): AgentEngine {
-  const primaryLLM = new GroqLLMProvider({
-    apiKey: options.groqApiKey,
-    model: options.groqModel || 'qwen/qwen3.8-27b',
-  });
+  const groqKeys = resolveProviderKeys('GROQ', options.groqApiKeys ?? options.groqApiKey);
+  const geminiKeys = resolveProviderKeys('GEMINI', options.geminiApiKeys ?? options.geminiApiKey);
 
-  const fallbackLLM = options.geminiApiKey
-    ? new GeminiLLMProvider({
-        apiKey: options.geminiApiKey,
-        model: options.geminiModel || 'gemini-1.5-flash',
+  const primaryGroqModel = options.groqModel || 'openai/gpt-oss-120b';
+  const secondaryGroqModel = primaryGroqModel === 'openai/gpt-oss-20b'
+    ? 'qwen/qwen3.8-27b'
+    : 'openai/gpt-oss-20b';
+
+  const providers: LLMProvider[] = [
+    ...groqKeys.map(
+      (apiKey) =>
+        new GroqLLMProvider({
+          apiKey,
+          model: primaryGroqModel,
+        })
+    ),
+    // 2ª camada Groq (bucket independente de 8.000 TPM na mesma chave — elimina falhas 429)
+    ...groqKeys.map(
+      (apiKey) =>
+        new GroqLLMProvider({
+          apiKey,
+          model: secondaryGroqModel,
+        })
+    ),
+    ...geminiKeys.map(
+      (apiKey) =>
+        new GeminiLLMProvider({
+          apiKey,
+          model: options.geminiModel || 'gemini-3.5-flash',
+        })
+    ),
+  ];
+
+  if (providers.length === 0) {
+    providers.push(
+      new GroqLLMProvider({
+        apiKey: '',
+        model: options.groqModel || 'openai/gpt-oss-120b',
       })
-    : undefined;
+    );
+  }
 
-  const orchestrator = new FallbackOrchestrator<LLMProvider>(primaryLLM, fallbackLLM);
+  const orchestrator = new FallbackOrchestrator<LLMProvider>(providers);
   const registry = createDefaultToolRegistry();
   const safetyGate = new SafetyGate();
   const executor = new ToolExecutor(registry, { safetyGate });
