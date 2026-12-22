@@ -65,7 +65,10 @@ export class GroqLLMProvider implements LLMProvider {
       payload.stream = true;
     }
 
-    const response = await fetch(`${this.baseUrl}/chat/completions`, {
+    let activeModel = this.model;
+    payload.model = activeModel;
+
+    let response = await fetch(`${this.baseUrl}/chat/completions`, {
       method: 'POST',
       headers: {
         'Authorization': `Bearer ${this.apiKey}`,
@@ -74,6 +77,46 @@ export class GroqLLMProvider implements LLMProvider {
       body: JSON.stringify(payload),
       signal: options.signal,
     });
+
+    if (response.status === 429 || response.status === 503) {
+      let waitMs = 1000;
+      try {
+        const errClone = response.clone();
+        const errJson: any = await errClone.json();
+        const msg = errJson?.error?.message || '';
+        const match = msg.match(/try again in ([\d\.]+)s/);
+        if (match) {
+          waitMs = Math.ceil(parseFloat(match[1]) * 1000) + 150;
+        }
+      } catch {}
+      waitMs = Math.min(Math.max(waitMs, 500), 4000);
+      console.warn(`[GroqLLMProvider] Rate limit (${response.status}) detectado. Aguardando ${waitMs}ms antes de retentar...`);
+      await new Promise((r) => setTimeout(r, waitMs));
+
+      const fallbackModel = (activeModel === 'qwen/qwen3.8-27b') ? 'openai/gpt-oss-20b' : 'qwen/qwen3.8-27b';
+      const candidateModels = [activeModel, fallbackModel];
+      for (const m of candidateModels) {
+        payload.model = m;
+        try {
+          const retryRes = await fetch(`${this.baseUrl}/chat/completions`, {
+            method: 'POST',
+            headers: {
+              'Authorization': `Bearer ${this.apiKey}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify(payload),
+            signal: options.signal,
+          });
+          if (retryRes && retryRes.ok) {
+            response = retryRes;
+            activeModel = m;
+            break;
+          } else if (retryRes) {
+            response = retryRes;
+          }
+        } catch {}
+      }
+    }
 
     if (!response.ok) {
       const errorText = await response.text();
@@ -174,7 +217,7 @@ export class GroqLLMProvider implements LLMProvider {
           outputTokens: Math.max(1, Math.round(fullContent.length / 4)),
         },
         provider: this.name,
-        model: this.model,
+        model: activeModel,
         latencyMs,
       };
     }
@@ -215,7 +258,7 @@ export class GroqLLMProvider implements LLMProvider {
         outputTokens: data.usage?.completion_tokens ?? 0,
       },
       provider: this.name,
-      model: this.model,
+      model: activeModel,
       latencyMs,
     };
   }

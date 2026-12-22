@@ -49,6 +49,7 @@ import { evaStore } from './core/memory/eva-store';
 import { lifeOsStore, parseDurationMs } from './core/memory/life-os-store';
 import { actionsStore, normalizeBrazilianPhone } from './core/memory/actions-store';
 import { youtubeOAuth } from './core/media/youtube-oauth';
+import { systemTelemetry } from './core/instrumentation/system-telemetry';
 import { launchSystemUri, resolveShoppingApp, realizarLigacaoTool, acionarCompraAppTool } from './tools/sensitive/ligacoes-compras';
 
 // =========================================================================
@@ -944,6 +945,22 @@ async function executeConfirmedVoiceTurn(
     latencyReport,
     audioStreamed: hasDispatchedFirstAudio,
   }));
+
+  try {
+    const now = new Date();
+    systemTelemetry.addEntry({
+      id: `${now.getTime()}`,
+      timestamp: now.toISOString(),
+      timeStr: now.toLocaleTimeString('pt-BR'),
+      status: 'answered',
+      userInput: userInputText,
+      reply: result.agentResult.textResponse,
+      latencyMs: totalMs,
+      breakdown: { sttMs, llmMs: llmFirstTokenMs, ttsMs: ttsFirstAudioMs },
+    });
+  } catch (err) {
+    console.warn('[TELEMETRIA] falha ao registrar turno:', err);
+  }
 
   if (!hasDispatchedFirstAudio) {
     trace.mark('t6');

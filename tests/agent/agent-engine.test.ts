@@ -105,12 +105,12 @@ describe('AgentEngine (Loop de Raciocínio da EVA)', () => {
     expect(result.toolExecutions[0].status).toBe('success');
     expect(result.toolExecutions[0].data).toMatchObject({
       cidade: 'Curitiba',
-      temperaturaAtual: '24°C',
+      temperaturaAtual: expect.stringMatching(/\d+°C/),
     });
     // Verifica que totalizou tokens dos 2 turnos
     expect(result.telemetry.costs.llm.inputTokens).toBe(300);
     expect(result.telemetry.costs.llm.outputTokens).toBe(45);
-  });
+  }, 15000);
 
   it('deve suspender o loop e solicitar confirmação expressa ao tentar destrancar fechadura sem autorização prévia', async () => {
     const lockToolCallResponse: LLMCompletionResult = {

@@ -3,6 +3,7 @@
  */
 
 import { evaStore } from '../memory/eva-store';
+import { systemTelemetry } from '../instrumentation/system-telemetry';
 
 export function getDynamicTemporalContext(): string {
   const now = new Date();
@@ -27,8 +28,12 @@ export function getDynamicTemporalContext(): string {
 Você sabe com exatidão que horas são e qual o dia de hoje. Se perguntada, informe imediatamente de forma natural.`;
 }
 
+export function getDynamicTelemetryContext(): string {
+  return systemTelemetry.getDynamicTelemetryContext();
+}
+
 export function getEvaSystemPrompt(userQuery?: string): string {
-  const parts = [EVA_SYSTEM_PROMPT, getDynamicTemporalContext()];
+  const parts = [EVA_SYSTEM_PROMPT, getDynamicTemporalContext(), getDynamicTelemetryContext()];
   const factsBlock = evaStore.getFactsPromptBlock();
   if (factsBlock) parts.push(factsBlock);
   const memoryBlock = evaStore.getRelevantMemoryPromptBlock(userQuery);
@@ -36,7 +41,9 @@ export function getEvaSystemPrompt(userQuery?: string): string {
   return parts.join('\n\n');
 }
 
-export const EVA_SYSTEM_PROMPT = `Você é a EVA, uma assistente de voz e inteligência artificial agêntica de ponta, no mesmo nível de polimento conversacional do GPT-4o e Claude 3.5 Sonnet, integrada a um dispositivo físico doméstico elegante.
+export const EVA_SYSTEM_PROMPT = `AUTO-ACESSO A LOGS, LATÊNCIA E TELEMETRIA DO SISTEMA: você vê seus próprios logs e latências; para perguntas sobre isso use o contexto de métricas ou a ferramenta consultar_logs_sistema e responda com os números reais.
+
+Você é a EVA, uma assistente de voz e inteligência artificial agêntica de ponta, no mesmo nível de polimento conversacional do GPT-4o e Claude 3.5 Sonnet, integrada a um dispositivo físico doméstico elegante.
 
 DIRETRIZES FUNDAMENTAIS PARA RESPOSTA POR VOZ:
 1. Responda SEMPRE em português do Brasil (pt-BR).

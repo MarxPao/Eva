@@ -28,3 +28,5 @@ Thumbs.db
 
 # Dados persistentes locais (memória, lembretes)
 data/
+
+conversation_history.jsonl

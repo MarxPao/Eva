@@ -1,0 +1,275 @@
+diff --git a/eva_arduino/eva_arduino.ino b/eva_arduino/eva_arduino.ino
+index ea3fa46..66ea097 100644
+--- a/eva_arduino/eva_arduino.ino
++++ b/eva_arduino/eva_arduino.ino
+@@ -101,6 +101,201 @@ unsigned long speakerMuteUntil = 0;
+ 
+ static i2s_chan_handle_t rx_chan = NULL;
+ WebSocketsClient webSocket;
++
++// ============================================================================
++// SAÍDA DE ÁUDIO — MAX98357A (I2S_NUM_1) | Falante 8Ω / 0.5W
++// ============================================================================
++// O backend (A2DPStreamer) envia PCM 16-bit mono 44.1kHz em frames binários de 1024 bytes
++// e respeita o controle de fluxo {"type":"flow_control","free_bytes":N}.
++// Ligação (ESP32 clássico): BCLK=26 | LRC=27 | DIN=33 | SD=3.3V
++//   VIN=3.3V e GAIN=3.3V (6 dB) para o falante de 0.5W.
++#if defined(CONFIG_IDF_TARGET_ESP32S3)
++  #define SPK_BCLK_PIN  4
++  #define SPK_LRC_PIN   5
++  #define SPK_DIN_PIN   6
++#else
++  #define SPK_BCLK_PIN  26
++  #define SPK_LRC_PIN   27
++  #define SPK_DIN_PIN   33
++#endif
++#define SPK_SAMPLE_RATE   44100
++// Ganho digital de segurança (potência escala com o quadrado: 0.5 => 25% da potência máx.)
++#define SPK_GAIN          0.70f
++// Passa-alta 4a ordem (2 biquads Butterworth): corta o grave que o falante 0,5W nao reproduz
++// e que estoura/satura. Libera margem para subir o volume do resto da voz.
++#define SPK_HPF_HZ        600.0f
++#define SPK_RING_BYTES    12288   // ~140ms; o backend mantém no máx. 8KB em trânsito
++#define SPK_FRAME_SAMPLES 256
++
++static i2s_chan_handle_t tx_chan = NULL;
++static uint8_t spkRing[SPK_RING_BYTES];
++static volatile uint32_t spkHead = 0;   // escrito só pelo loop (produtor)
++static volatile uint32_t spkTail = 0;   // escrito só pela task de áudio (consumidor)
++static volatile bool spkFlushRequest = false;
++static volatile unsigned long spkLastPushMs = 0;
++static volatile uint32_t spkOverflowBytes = 0;
++static volatile uint32_t spkUnderruns = 0;
++static bool spkReady = false;
++// Jitter buffer: só começa a tocar com ~46ms acumulados (evita picotes/estalos por atraso do Wi-Fi)
++#define SPK_PREBUFFER_BYTES 4096
++// Se não chega mais áudio há 80ms, toca o restante (fim da frase) mesmo abaixo do prebuffer
++#define SPK_DRAIN_IDLE_MS   80
++// Após 400ms sem áudio, desliga o clock I2S (MAX98357A entra em mudo)
++#define SPK_IDLE_OFF_MS     400
++
++static inline uint32_t spkUsed() { return (spkHead - spkTail + SPK_RING_BYTES) % SPK_RING_BYTES; }
++static inline uint32_t spkFree() { return SPK_RING_BYTES - 1 - spkUsed(); }
++
++void spkPush(const uint8_t* data, size_t len) {
++  len &= ~((size_t)1);
++  size_t freeB = spkFree() & ~((uint32_t)1);
++  if (len > freeB) {
++    spkOverflowBytes += (len - freeB);
++    len = freeB;
++  }
++  spkLastPushMs = millis();
++  uint32_t h = spkHead;
++  for (size_t i = 0; i < len; i++) {
++    spkRing[h] = data[i];
++    h = (h + 1) % SPK_RING_BYTES;
++  }
++  spkHead = h;
++}
++
++struct Biquad { float b0, b1, b2, a1, a2, z1 = 0, z2 = 0;
++  inline float run(float x) { float y = b0 * x + z1; z1 = b1 * x - a1 * y + z2; z2 = b2 * x - a2 * y; return y; } };
++static Biquad spkHpf[2];
++void spkHpfInit() {
++  const float Qs[2] = {0.5412f, 1.3066f};  // Butterworth 4a ordem
++  float w = 2.0f * PI * SPK_HPF_HZ / SPK_SAMPLE_RATE, cw = cosf(w), sw = sinf(w);
++  for (int k = 0; k < 2; k++) {
++    float al = sw / (2.0f * Qs[k]), a0 = 1.0f + al;
++    spkHpf[k].b0 = (1.0f + cw) / 2.0f / a0; spkHpf[k].b1 = -(1.0f + cw) / a0; spkHpf[k].b2 = spkHpf[k].b0;
++    spkHpf[k].a1 = -2.0f * cw / a0; spkHpf[k].a2 = (1.0f - al) / a0;
++  }
++}
++
++void spkTask(void* arg) {
++  // Estéreo com L=R: com SD=3.3V o MAX98357A toca o canal esquerdo, que recebe o mesmo sinal
++  static int16_t out[SPK_FRAME_SAMPLES * 2];
++  bool playing = false;
++  bool clkOn = false;                 // clock I2S ligado?
++  unsigned long lastActiveMs = 0;
++  for (;;) {
++    if (spkFlushRequest) {
++      spkTail = spkHead;
++      spkFlushRequest = false;
++      for (auto& q : spkHpf) q.z1 = q.z2 = 0;
++      playing = false;
++    }
++    uint32_t used = spkUsed();
++    if (!playing) {
++      bool enough = used >= SPK_PREBUFFER_BYTES;
++      bool draining = used > 0 && (millis() - spkLastPushMs) > SPK_DRAIN_IDLE_MS;
++      if (!enough && !draining) {
++        // Ocioso: para o clock I2S. Sem LRCLK o MAX98357A desliga as saídas,
++        // eliminando o chiado/zumbido de fundo da alimentação entre as falas.
++        if (clkOn && millis() - lastActiveMs > SPK_IDLE_OFF_MS) {
++          i2s_channel_disable(tx_chan);
++          clkOn = false;
++        }
++        vTaskDelay(pdMS_TO_TICKS(5));
++        continue;
++      }
++      if (!clkOn) {
++        i2s_channel_enable(tx_chan);
++        clkOn = true;
++      }
++      playing = true;
++    }
++    lastActiveMs = millis();
++    uint32_t avail = used / 2;
++    if (avail == 0) {
++      // Buffer esvaziou: volta a acumular antes de tocar de novo
++      if (millis() - spkLastPushMs < SPK_DRAIN_IDLE_MS) spkUnderruns++;
++      playing = false;
++      continue;
++    }
++    size_t n = avail < SPK_FRAME_SAMPLES ? avail : SPK_FRAME_SAMPLES;
++    uint32_t t = spkTail;
++    for (size_t i = 0; i < n; i++) {
++      int16_t s = (int16_t)(spkRing[t] | (spkRing[(t + 1) % SPK_RING_BYTES] << 8));
++      t = (t + 2) % SPK_RING_BYTES;
++      float f = spkHpf[1].run(spkHpf[0].run((float)s)) * SPK_GAIN;
++      // Limitador suave: acima de 70% comprime com tanh em vez de cortar seco (sem estouro)
++      const float T = 23000.0f, R = 32000.0f - 23000.0f;
++      float af = fabsf(f);
++      if (af > T) { af = T + R * tanhf((af - T) / R); f = f < 0 ? -af : af; }
++      int16_t v = (int16_t)f;
++      out[i * 2] = v;
++      out[i * 2 + 1] = v;
++    }
++    spkTail = t;
++    size_t written = 0;
++    i2s_channel_write(tx_chan, out, n * 2 * sizeof(int16_t), &written, portMAX_DELAY);
++  }
++}
++
++void i2sSpeakerInit() {
++  i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_1, I2S_ROLE_MASTER);
++  chan_cfg.dma_desc_num = 6;
++  chan_cfg.dma_frame_num = 256;
++  chan_cfg.auto_clear = true;
++  if (i2s_new_channel(&chan_cfg, &tx_chan, NULL) != ESP_OK) {
++    LOG_PRINTLN("[SPK] ERRO ao alocar canal I2S TX.");
++    return;
++  }
++  i2s_std_config_t std_cfg = {
++    .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(SPK_SAMPLE_RATE),
++    .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO),
++    .gpio_cfg = {
++      .mclk = I2S_GPIO_UNUSED,
++      .bclk = (gpio_num_t)SPK_BCLK_PIN,
++      .ws = (gpio_num_t)SPK_LRC_PIN,
++      .dout = (gpio_num_t)SPK_DIN_PIN,
++      .din = I2S_GPIO_UNUSED,
++      .invert_flags = { .mclk_inv = false, .bclk_inv = false, .ws_inv = false },
++    },
++  };
++  // Canal fica desabilitado (amp mudo) até chegar áudio; spkTask liga/desliga o clock
++  std_cfg.clk_cfg.clk_src = I2S_CLK_SRC_APLL;  // clock de audio mais preciso (menos jitter)
++  spkHpfInit();
++  esp_err_t err = i2s_channel_init_std_mode(tx_chan, &std_cfg);
++  if (err != ESP_OK) {
++    std_cfg.clk_cfg.clk_src = I2S_CLK_SRC_DEFAULT;
++    err = i2s_channel_init_std_mode(tx_chan, &std_cfg);
++  }
++  if (err != ESP_OK) {
++    LOG_PRINTLN("[SPK] ERRO ao inicializar MAX98357A.");
++    return;
++  }
++  xTaskCreatePinnedToCore(spkTask, "spk", 4096, NULL, 3, NULL, 1);
++  spkReady = true;
++  LOG_PRINTF("[SPK] 🔊 MAX98357A ativo (BCLK=%d LRC=%d DIN=%d, %d Hz, ganho %.2f)\n",
++             SPK_BCLK_PIN, SPK_LRC_PIN, SPK_DIN_PIN, SPK_SAMPLE_RATE, SPK_GAIN);
++}
++
++// Anuncia ao backend que há saída de áudio local (habilita o envio de PCM)
++void spkAnnounce() {
++  if (!spkReady) return;
++  webSocket.sendTXT("{\"type\":\"bt_state\",\"connected\":true,\"deviceName\":\"MAX98357A\"}");
++}
++
++// Limitador suave do microfone: abaixo de 24000 é linear (voz normal intacta);
++// acima disso comprime com tanh até 32767, em vez de cortar seco (clipping = áudio estourado).
++static inline int32_t micSoftLimit(float y) {
++  const float T = 24000.0f, R = 32767.0f - 24000.0f;
++  float a = fabsf(y);
++  if (a <= T) return (int32_t)y;
++  float o = T + R * tanhf((a - T) / R);
++  return (int32_t)(y < 0 ? -o : o);
++}
++
++void spkSendFlowControl() {
++  char msg[64];
++  snprintf(msg, sizeof(msg), "{\"type\":\"flow_control\",\"free_bytes\":%u}", (unsigned)spkFree());
++  webSocket.sendTXT(msg);
++}
+ int32_t audioBuffer[BUFFER_PAIRS * 2]; // Captura Stereo (Left/Right mic)
+ uint32_t recordedSamples = 0;
+ 
+@@ -206,14 +401,19 @@ void webSocketEvent(WStype_t type, uint8_t* payload, size_t length) {
+       LOG_PRINTLN("[WebSocket] ✅ CONECTADO COM SUCESSO AO BACKEND EVA NO PC!");
+       printMemoryReport("AFTER_WS_CONNECT");
+       webSocket.sendTXT("{\"level\":0,\"rms\":0.0}");
++      spkAnnounce();
+       break;
+     }
+     case WStype_BIN:
+-      // Sem reprodução de áudio local no ESP32 (áudio sai no PC)
++      // PCM 16-bit mono 44.1kHz do backend -> MAX98357A
++      if (spkReady) {
++        spkPush(payload, length); // flow_control é enviado periodicamente no loop (não por frame)
++      }
+       break;
+     case WStype_TEXT: {
+       String msg = String((char*)payload);
+       if (msg.indexOf("\"interrupt\"") >= 0) {
++        spkFlushRequest = true; // barge-in: descarta áudio pendente no alto-falante
+         speakerMuteUntil = 0;
+         LOG_PRINTLN("[BARGE-IN] ⚡ Interrupção de fala recebida! VAD reativado imediatamente.");
+       } else if (msg.indexOf("\"cmd\":\"speaking_start\"") >= 0 || msg.indexOf("\"speaking_start\"") >= 0 ||
+@@ -437,6 +637,7 @@ void setup() {
+ 
+   printMemoryReport("04_BEFORE_I2S");
+   i2sMicInit();
++  i2sSpeakerInit();
+   printMemoryReport("04_AFTER_I2S");
+ 
+   printMemoryReport("05_BEFORE_WIFI");
+@@ -520,6 +721,21 @@ void loop() {
+   esp_task_wdt_reset();
+   webSocket.loop();
+ 
++  // Controle de fluxo periódico enquanto o alto-falante consome o buffer
++  static unsigned long lastFlow = 0;
++  if (spkReady && webSocket.isConnected() && millis() - lastFlow > 40 &&
++      (spkUsed() > 0 || millis() - spkLastPushMs < 500)) {
++    lastFlow = millis();
++    spkSendFlowControl();
++  }
++  static uint32_t lastOverflow = 0, lastUnderruns = 0;
++  if (spkOverflowBytes != lastOverflow || spkUnderruns != lastUnderruns) {
++    lastOverflow = spkOverflowBytes;
++    lastUnderruns = spkUnderruns;
++    LOG_PRINTF("[SPK] ⚠️ Buffer: %u bytes descartados (overflow), %u underruns\n",
++               (unsigned)lastOverflow, (unsigned)lastUnderruns);
++  }
++
+   static unsigned long lastMemReport = 0;
+   if (millis() - lastMemReport >= 5000) {
+     lastMemReport = millis();
+@@ -591,7 +807,7 @@ void loop() {
+         float y = x - dcBlockerX + 0.970f * dcBlockerY;
+         dcBlockerX = x;
+         dcBlockerY = y;
+-        int32_t val = (int32_t)y;
++        int32_t val = micSoftLimit(y);
+ 
+         if (val > 32767) val = 32767;
+         if (val < -32768) val = -32768;
+@@ -647,7 +863,7 @@ void loop() {
+         float y = x - dcBlockerX + 0.970f * dcBlockerY;
+         dcBlockerX = x;
+         dcBlockerY = y;
+-        int32_t val = (int32_t)y;
++        int32_t val = micSoftLimit(y);
+ 
+         if (val > 32767) val = 32767;
+         if (val < -32768) val = -32768;

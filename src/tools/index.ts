@@ -3,6 +3,7 @@ import { consultarClimaTool } from './low-risk/consultar-clima';
 import { criarLembreteTool } from './low-risk/criar-lembrete';
 import { consultarAgendaTool } from './low-risk/consultar-agenda';
 import { buscarWebTool } from './low-risk/buscar-web';
+import { consultarLogsSistemaTool } from './low-risk/consultar-logs-sistema';
 import { consultarDataHoraTool } from './low-risk/consultar-data-hora';
 import { tocarYoutubeTool, buscarYoutubeTool, controlarMidiaTool } from './low-risk/youtube-media';
 import {
@@ -42,6 +43,7 @@ export const ALL_TOOLS = [
   realizarLigacaoTool,
   acionarCompraAppTool,
   buscarWebTool,
+  consultarLogsSistemaTool,
   consultarDataHoraTool,
   tocarYoutubeTool,
   buscarYoutubeTool,
@@ -73,6 +75,7 @@ export {
   gerenciarComprasTool,
   gerenciarContasTool,
   buscarWebTool,
+  consultarLogsSistemaTool,
   consultarDataHoraTool,
   tocarYoutubeTool,
   buscarYoutubeTool,
