@@ -1,0 +1,194 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+// Nenhum teste pode discar nem abrir aplicativo de verdade.
+const launched = vi.hoisted(() => [] as string[][]);
+vi.mock('child_process', async (original) => ({
+  ...(await original<typeof import('child_process')>()),
+  execFile: (cmd: string, args: string[], ...rest: any[]) => {
+    launched.push([cmd, ...args]);
+    rest.at(-1)(cmd === 'adb' ? new Error('sem adb') : null, { stdout: '', stderr: '' });
+  },
+}));
+
+import { AgentEngine } from '../../src/core/agent/agent-engine';
+import { actionsStore } from '../../src/core/memory/actions-store';
+import { lifeOsStore } from '../../src/core/memory/life-os-store';
+import { FallbackOrchestrator } from '../../src/core/providers/fallback-orchestrator';
+import { LLMCompletionResult, LLMProvider } from '../../src/core/providers/types';
+import { ToolExecutor } from '../../src/core/tools/tool-executor';
+import { createDefaultToolRegistry, realizarLigacaoTool } from '../../src/tools';
+
+const registry = createDefaultToolRegistry();
+const executor = new ToolExecutor(registry);
+const ctx = { interactionId: 't', timestamp: new Date() };
+const run = (tool: string, params: object) => executor.execute<any>(tool, params, ctx);
+const approve = (r: Awaited<ReturnType<typeof run>>) =>
+  executor.execute<any>(r.confirmation!.toolName, r.confirmation!.parameters, { ...ctx, confirmed: true });
+
+const usage = { inputTokens: 1, outputTokens: 1 };
+const says = (content: string): LLMCompletionResult => ({ content, usage, provider: 'm', model: 'm', latencyMs: 1 });
+const calls = (name: string, args: Record<string, unknown>): LLMCompletionResult => ({
+  content: null,
+  toolCalls: [{ id: 'c1', name, rawArguments: JSON.stringify(args), parsedArguments: args }],
+  usage,
+  provider: 'm',
+  model: 'm',
+  latencyMs: 1,
+});
+function engineWith(...replies: LLMCompletionResult[]) {
+  const generate = vi.fn<LLMProvider['generate']>();
+  for (const r of replies) generate.mockResolvedValueOnce(r);
+  const llm: LLMProvider = { name: 'm', model: 'm', generate, isHealthy: async () => true };
+  return { generate, engine: new AgentEngine({ llmOrchestrator: new FallbackOrchestrator(llm), registry, executor }) };
+}
+
+beforeEach(() => {
+  launched.length = 0;
+  for (const c of actionsStore.listContacts()) actionsStore.removeContact(c.id);
+  for (const e of lifeOsStore.listEvents()) lifeOsStore.deleteEvent(e.id);
+  for (const b of lifeOsStore.listBills()) lifeOsStore.deleteBill(b.id);
+});
+
+describe('Ações com efeito externo só acontecem com confirmação', () => {
+  it('ligação, WhatsApp e compra pedidas pelo modelo param na confirmação', async () => {
+    actionsStore.upsertContact({ nome: 'Ana Lima', telefone: '11 90000-0001' });
+    for (const [tool, params] of [
+      ['realizar_ligacao', { destinatario: 'ana' }],
+      ['realizar_ligacao', { destinatario: 'ana', canal: 'whatsapp', mensagemWhatsapp: 'oi' }],
+      ['realizar_ligacao', { destinatario: '11 90000-0009' }],
+      ['acionar_compra_app', { produto: 'pizza' }],
+    ] as const) {
+      expect((await run(tool, params)).status).toBe('confirmation_required');
+    }
+    expect(launched).toEqual([]);
+  });
+
+  it('a confirmação da ligação mostra o contato encontrado, não só o nome falado', async () => {
+    actionsStore.upsertContact({ nome: 'Ana Lima', telefone: '11 90000-0001' });
+    const asked = await run('realizar_ligacao', { destinatario: 'ana' });
+    expect(asked.confirmation?.prompt).toContain('Ana Lima');
+    expect((await approve(asked)).data.nome).toBe('Ana Lima');
+    expect(launched.length).toBeGreaterThan(0);
+  });
+
+  it('uma confirmação vale só para a ação confirmada, não para a próxima que o modelo pedir', async () => {
+    const { engine } = engineWith(calls('realizar_ligacao', { destinatario: '11 90000-0009' }));
+    const result = await engine.confirmAction({
+      toolName: 'destrancar_fechadura',
+      prompt: '?',
+      parameters: { porta: 'principal' },
+    });
+    expect(launched).toEqual([]);
+    expect(result.requiresConfirmation).toBe(true);
+    expect(result.pendingConfirmation?.toolName).toBe('realizar_ligacao');
+  });
+
+  it('se a ação confirmada falha, o modelo é informado da falha', async () => {
+    const { engine, generate } = engineWith(says('Não consegui.'));
+    await engine.confirmAction({ toolName: 'destrancar_fechadura', prompt: '?', parameters: {} });
+    const sent = generate.mock.calls[0][0].map((m) => m.content).join('\n');
+    expect(sent).toContain('FALHOU');
+    expect(sent).not.toContain('confirmada e executada com resultado');
+  });
+});
+
+describe('Apagar contato, conta ou evento', () => {
+  const seed = {
+    gerenciar_contatos: () => actionsStore.upsertContact({ nome: 'Ana Lima', telefone: '11 90000-0001' }),
+    gerenciar_eventos: () => lifeOsStore.addEvent({ titulo: 'Dentista' }),
+    gerenciar_contas: () => lifeOsStore.addBill({ nome: 'Luz', vencimento: 'amanhã' }),
+  };
+  const count = () =>
+    actionsStore.listContacts().length + lifeOsStore.listEvents().length + lifeOsStore.listBills().length;
+
+  it.each([
+    ['gerenciar_contatos', { acao: 'remover', nome: 'ana' }, 'Ana Lima'],
+    ['gerenciar_eventos', { acao: 'remover', titulo: 'dentista' }, 'Dentista'],
+    ['gerenciar_contas', { acao: 'remover', nome: 'luz' }, 'Luz'],
+  ] as const)('%s pede confirmação com o nome do item e só então apaga', async (tool, params, label) => {
+    seed[tool]();
+    const asked = await run(tool, params);
+    expect(asked.status).toBe('confirmation_required');
+    expect(asked.confirmation?.prompt).toContain(label);
+    expect(count()).toBe(1);
+
+    expect((await approve(asked)).data.sucesso).toBe(true);
+    expect(count()).toBe(0);
+  });
+
+  it('o item apagado é o que foi confirmado, mesmo que outro parecido surja antes do "sim"', async () => {
+    lifeOsStore.addEvent({ titulo: 'Reunião geral', data: 'amanhã' });
+    const asked = await run('gerenciar_eventos', { acao: 'remover', titulo: 'reunião' });
+    lifeOsStore.addEvent({ titulo: 'Reunião', data: 'hoje' });
+    await approve(asked);
+    expect(lifeOsStore.listEvents().map((e) => e.titulo)).toEqual(['Reunião']);
+  });
+
+  it('item inexistente responde que não encontrou, sem pedir confirmação', async () => {
+    for (const [tool, params] of [
+      ['gerenciar_contatos', { acao: 'remover', nome: 'zé' }],
+      ['gerenciar_eventos', { acao: 'remover', titulo: 'zé' }],
+      ['gerenciar_contas', { acao: 'remover', nome: 'zé' }],
+      ['gerenciar_contas', { acao: 'remover' }],
+    ] as const) {
+      const res = await run(tool, params);
+      expect(res.status).toBe('success');
+      expect(res.data.sucesso).toBe(false);
+    }
+  });
+
+  it('listar e criar continuam sem confirmação', async () => {
+    expect((await run('gerenciar_contas', { acao: 'adicionar', nome: 'Gás' })).data.sucesso).toBe(true);
+    expect((await run('gerenciar_contas', { acao: 'listar' })).status).toBe('success');
+    expect((await run('gerenciar_eventos', { acao: 'criar', titulo: 'X' })).data.sucesso).toBe(true);
+    expect((await run('gerenciar_contatos', { acao: 'listar' })).status).toBe('success');
+  });
+});
+
+describe('Nome ambíguo: pergunta em vez de escolher o primeiro', () => {
+  const expectQuestion = (res: Awaited<ReturnType<typeof run>>, ...options: string[]) => {
+    expect(res.status).toBe('success');
+    expect(res.data.sucesso).toBe(false);
+    for (const o of options) expect(res.data.mensagem).toContain(o);
+  };
+
+  it('ligação e remoção de contato', async () => {
+    actionsStore.upsertContact({ nome: 'Carlos Lima', telefone: '11 90000-0001' });
+    actionsStore.upsertContact({ nome: 'Carlos Souza', telefone: '11 90000-0002' });
+    expectQuestion(await run('realizar_ligacao', { destinatario: 'carlos' }), 'Carlos Lima', 'Carlos Souza');
+    expectQuestion(await run('gerenciar_contatos', { acao: 'remover', nome: 'carlos' }), 'Carlos Lima', 'Carlos Souza');
+
+    // O botão de ligar da página chama a ferramenta direto: também não pode escolher sozinho.
+    const direct = await realizarLigacaoTool.execute({ destinatario: 'carlos' }, { ...ctx, confirmed: true });
+    expect(direct.sucesso).toBe(false);
+    expect(launched).toEqual([]);
+
+    expect((await run('realizar_ligacao', { destinatario: 'carlos souza' })).confirmation?.prompt).toContain('Carlos Souza');
+  });
+
+  it('nome exato não é ambíguo', async () => {
+    actionsStore.upsertContact({ nome: 'Ana', telefone: '11 90000-0001' });
+    actionsStore.upsertContact({ nome: 'Ana Paula', telefone: '11 90000-0002' });
+    expect((await run('realizar_ligacao', { destinatario: 'ana' })).confirmation?.parameters.destinatario).toBe('Ana');
+  });
+
+  it('eventos de mesmo nome se resolvem pela data', async () => {
+    lifeOsStore.addEvent({ titulo: 'Consulta', data: 'hoje' });
+    const tomorrow = lifeOsStore.addEvent({ titulo: 'Consulta', data: 'amanhã' });
+    expectQuestion(await run('gerenciar_eventos', { acao: 'remover', titulo: 'consulta' }), 'Consulta', tomorrow.data);
+    const asked = await run('gerenciar_eventos', { acao: 'remover', titulo: 'consulta', data: 'amanhã' });
+    await approve(asked);
+    expect(lifeOsStore.listEvents().map((e) => e.id)).not.toContain(tomorrow.id);
+    expect(lifeOsStore.listEvents()).toHaveLength(1);
+  });
+
+  it('contas: pagar e remover', async () => {
+    lifeOsStore.addBill({ nome: 'Cartão azul', vencimento: 'amanhã' });
+    lifeOsStore.addBill({ nome: 'Cartão verde', vencimento: 'amanhã' });
+    for (const acao of ['pagar', 'remover']) {
+      expectQuestion(await run('gerenciar_contas', { acao, nome: 'cartão' }), 'Cartão azul', 'Cartão verde');
+    }
+    expect(lifeOsStore.listBills().every((b) => !b.pago)).toBe(true);
+    expect((await run('gerenciar_contas', { acao: 'pagar', nome: 'cartão azul' })).data.sucesso).toBe(true);
+  });
+});

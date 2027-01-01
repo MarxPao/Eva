@@ -127,6 +127,16 @@ function findItem<T extends { id: string }>(items: T[], idOrQuery: string, getNa
   );
 }
 
+/** Todos os itens a que um nome falado pode se referir; mais de um significa ambiguidade. */
+function findCandidates<T extends { id: string }>(items: T[], idOrQuery: string, getName: (item: T) => string): T[] {
+  const q = normSearch(idOrQuery);
+  if (!q) return [];
+  const byId = items.filter((i) => i.id === idOrQuery);
+  if (byId.length > 0) return byId;
+  const exact = items.filter((i) => normSearch(getName(i)) === q);
+  return exact.length > 0 ? exact : items.filter((i) => normSearch(getName(i)).includes(q));
+}
+
 export class LifeOsStore extends EventEmitter {
   private readonly db: DatabaseSync;
 
@@ -262,6 +272,14 @@ export class LifeOsStore extends EventEmitter {
       notas: r.notas,
       criadoEm: r.criado_em,
     }));
+  }
+
+  public findEventCandidates(idOrQuery: string, data?: string, now: Date = new Date()): CalendarEvent[] {
+    const rows = this.db
+      .prepare('SELECT id, titulo, data, hora, local, notas, criado_em AS criadoEm FROM events ORDER BY data ASC, hora ASC')
+      .all() as unknown as CalendarEvent[];
+    const onDate = data?.trim() ? rows.filter((e) => e.data === normalizeDatePt(data, now)) : rows;
+    return findCandidates(onDate, idOrQuery, (e) => e.titulo);
   }
 
   public deleteEvent(idOrQuery: string): boolean {
@@ -680,6 +698,14 @@ export class LifeOsStore extends EventEmitter {
       : 'SELECT id, nome, valor, vencimento, recorrente, pago, pago_em, codigo_barras, criado_em FROM bills WHERE pago = 0 ORDER BY vencimento ASC';
     const rows = this.db.prepare(sql).all() as any[];
     return rows.map((r) => this.hydrateBill(r, now));
+  }
+
+  /** Contas pendentes têm prioridade: o histórico pago só conta quando nenhuma pendente corresponde. */
+  public findBillCandidates(idOrQuery: string, vencimento?: string, now: Date = new Date()): BillItem[] {
+    const due = vencimento?.trim() ? normalizeDatePt(vencimento, now) : '';
+    const bills = this.listBills(true, now).filter((b) => !due || b.vencimento === due);
+    const pending = findCandidates(bills.filter((b) => !b.pago), idOrQuery, (b) => b.nome);
+    return pending.length > 0 ? pending : findCandidates(bills, idOrQuery, (b) => b.nome);
   }
 
   public payBill(idOrQuery: string, now: Date = new Date()): { paid: BillItem; nextRecurring?: BillItem } | null {

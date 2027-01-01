@@ -2,7 +2,8 @@ import { z } from 'zod';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { ToolDefinition } from '../../core/tools/types';
-import { actionsStore, normalizeBrazilianPhone } from '../../core/memory/actions-store';
+import { actionsStore, ContactItem, normalizeBrazilianPhone } from '../../core/memory/actions-store';
+import { pickSingleTarget } from '../ambiguity';
 
 const execFileAsync = promisify(execFile);
 
@@ -135,11 +136,37 @@ export const GerenciarContatosSchema = z.object({
 
 export type GerenciarContatosParams = z.infer<typeof GerenciarContatosSchema>;
 
+function pickContact(name: string, notFoundMessage: string) {
+  return pickSingleTarget(
+    actionsStore.findContactCandidates(name),
+    (c: ContactItem) => `${c.nome}, telefone ${c.telefoneFormatado}`,
+    notFoundMessage
+  );
+}
+
+const looksLikePhone = (text: string) => text.replace(/\D+/g, '').length >= 3 && !/[a-zA-Z]{2,}/.test(text);
+
+function pickCallContact(name: string) {
+  return pickContact(
+    name,
+    `Não encontrei "${name}" na sua agenda local. Me diga o número com DDD para eu salvar ou discar direto.`
+  );
+}
+
 export const gerenciarContatosTool: ToolDefinition<GerenciarContatosParams, any> = {
   name: 'gerenciar_contatos',
-  description: 'Adiciona, lista, busca ou remove contatos e telefones salvos localmente na agenda da EVA.',
+  description: 'Adiciona, lista, busca ou remove contatos e telefones salvos localmente na agenda da EVA. Remover requer confirmação do usuário.',
   sensitivity: 'low',
-  requiresConfirmation: false,
+  requiresConfirmation: (p) => p.acao === 'remover' && !!p.nome,
+  resolveTarget: (params) => {
+    if (params.acao !== 'remover' || !params.nome) return { params };
+    const picked = pickContact(params.nome, `Contato "${params.nome}" não encontrado na agenda.`);
+    return 'target' in picked ? { params: { ...params, nome: picked.target.id } } : picked;
+  },
+  confirmationPrompt: (p) => {
+    const c = actionsStore.findContactCandidates(p.nome || '')[0];
+    return c ? `Posso apagar o contato ${c.nome}, telefone ${c.telefoneFormatado}?` : 'Posso apagar o contato?';
+  },
   schema: GerenciarContatosSchema,
   execute: async (params) => {
     switch (params.acao) {
@@ -199,26 +226,26 @@ export const realizarLigacaoTool: ToolDefinition<RealizarLigacaoParams, any> = {
   description: 'Disca ou inicia ligação para um contato da agenda ou número de telefone via celular Android (ADB), discador do Windows (Vincular ao Celular / tel:) ou WhatsApp. Requer confirmação do usuário.',
   sensitivity: 'high',
   requiresConfirmation: true,
+  resolveTarget: (params) => {
+    const name = params.destinatario.trim();
+    if (looksLikePhone(name)) return { params };
+    const picked = pickCallContact(name);
+    return 'target' in picked ? { params: { ...params, destinatario: picked.target.nome } } : picked;
+  },
   confirmationPrompt: (p) =>
     `Posso iniciar a ligação para ${p.destinatario}${p.canal && p.canal !== 'auto' ? ` via ${p.canal}` : ''} agora?`,
   schema: RealizarLigacaoSchema,
   execute: async (params) => {
     const rawDest = params.destinatario.trim();
-    const looksLikePhone = rawDest.replace(/\D+/g, '').length >= 3 && !/[a-zA-Z]{2,}/.test(rawDest);
 
     let nome = rawDest;
     let rawPhone = rawDest;
 
-    if (!looksLikePhone) {
-      const contact = actionsStore.findContactBestMatch(rawDest);
-      if (!contact) {
-        return {
-          sucesso: false,
-          mensagem: `Não encontrei "${rawDest}" na sua agenda local. Me diga o número com DDD para eu salvar ou discar direto.`,
-        };
-      }
-      nome = contact.nome;
-      rawPhone = contact.telefone;
+    if (!looksLikePhone(rawDest)) {
+      const picked = pickCallContact(rawDest);
+      if (!('target' in picked)) return picked.response;
+      nome = picked.target.nome;
+      rawPhone = picked.target.telefone;
     }
 
     const phone = normalizeBrazilianPhone(rawPhone);

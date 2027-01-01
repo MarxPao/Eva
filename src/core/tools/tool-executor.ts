@@ -64,7 +64,30 @@ export class ToolExecutor {
       };
     }
 
-    const validatedParams = parseResult.data;
+    let validatedParams = parseResult.data;
+
+    // Alvo inexistente ou ambíguo: devolve a pergunta ao agente sem executar nada
+    if (tool.resolveTarget) {
+      try {
+        const target = tool.resolveTarget(validatedParams);
+        if ('response' in target) {
+          return {
+            toolName,
+            status: 'success',
+            data: target.response as TResult,
+            executionTimeMs: Date.now() - startTime,
+          };
+        }
+        validatedParams = target.params;
+      } catch (err: any) {
+        return {
+          toolName,
+          status: 'failure',
+          error: err?.message || String(err),
+          executionTimeMs: Date.now() - startTime,
+        };
+      }
+    }
 
     // 2. Verificação de SafetyGate (Human-in-the-loop para ações sensíveis)
     const safetyCheck = this.safetyGate.evaluate(tool, validatedParams, context);

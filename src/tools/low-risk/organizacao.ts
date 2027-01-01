@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { ToolDefinition } from '../../core/tools/types';
 import { lifeOsStore, parseDurationMs } from '../../core/memory/life-os-store';
+import { pickSingleTarget } from '../ambiguity';
 
 // =========================================================================
 // 1. EVENTOS NA AGENDA
@@ -16,9 +17,22 @@ export const GerenciarEventosSchema = z.object({
 
 export const gerenciarEventosTool: ToolDefinition<z.infer<typeof GerenciarEventosSchema>, any> = {
   name: 'gerenciar_eventos',
-  description: 'Cria, lista ou remove eventos e compromissos na agenda local da EVA.',
+  description: 'Cria, lista ou remove eventos e compromissos na agenda local da EVA. Remover requer confirmação do usuário.',
   sensitivity: 'low',
-  requiresConfirmation: false,
+  requiresConfirmation: (p) => p.acao === 'remover' && !!p.titulo,
+  resolveTarget: (params) => {
+    if (params.acao !== 'remover' || !params.titulo) return { params };
+    const picked = pickSingleTarget(
+      lifeOsStore.findEventCandidates(params.titulo, params.data),
+      (e) => `${e.titulo} em ${e.data} às ${e.hora}`,
+      'Evento não encontrado.'
+    );
+    return 'target' in picked ? { params: { ...params, titulo: picked.target.id } } : picked;
+  },
+  confirmationPrompt: (p) => {
+    const e = lifeOsStore.findEventCandidates(p.titulo || '')[0];
+    return e ? `Posso remover "${e.titulo}", do dia ${e.data.split('-').reverse().join('/')} às ${e.hora}, da sua agenda?` : 'Posso remover o evento?';
+  },
   schema: GerenciarEventosSchema,
   execute: async (params) => {
     if (params.acao === 'listar') {
@@ -219,9 +233,22 @@ export const GerenciarContasSchema = z.object({
 
 export const gerenciarContasTool: ToolDefinition<z.infer<typeof GerenciarContasSchema>, any> = {
   name: 'gerenciar_contas',
-  description: 'Cadastra, lista, resume valores pendentes/vencidos, marca como paga por voz ou remove contas e boletos locais.',
+  description: 'Cadastra, lista, resume valores pendentes/vencidos, marca como paga por voz ou remove contas e boletos locais. Remover requer confirmação do usuário.',
   sensitivity: 'low',
-  requiresConfirmation: false,
+  requiresConfirmation: (p) => p.acao === 'remover' && !!p.nome,
+  resolveTarget: (params) => {
+    if ((params.acao !== 'remover' && params.acao !== 'pagar') || !params.nome) return { params };
+    const picked = pickSingleTarget(
+      lifeOsStore.findBillCandidates(params.nome, params.vencimento),
+      (b) => `${b.nome} com vencimento em ${b.vencimento}`,
+      'Conta não encontrada.'
+    );
+    return 'target' in picked ? { params: { ...params, nome: picked.target.id } } : picked;
+  },
+  confirmationPrompt: (p) => {
+    const b = lifeOsStore.findBillCandidates(p.nome || '')[0];
+    return b ? `Posso remover a conta "${b.nome}", com vencimento em ${b.vencimento.split('-').reverse().join('/')}?` : 'Posso remover a conta?';
+  },
   schema: GerenciarContasSchema,
   execute: async (params) => {
     if (params.acao === 'resumo' || params.acao === 'listar') {
@@ -253,7 +280,7 @@ export const gerenciarContasTool: ToolDefinition<z.infer<typeof GerenciarContasS
       const result = lifeOsStore.payBill(params.nome);
       return result
         ? { sucesso: true, contaPaga: result.paid, proximoMesGerado: result.nextRecurring || null }
-        : { sucesso: false, erro: `Não encontrei conta pendente com o nome "${params.nome}".` };
+        : { sucesso: false, erro: 'Não encontrei conta pendente com esse nome.' };
     }
     const removed = lifeOsStore.deleteBill(params.nome);
     return { sucesso: removed, mensagem: removed ? 'Conta removida.' : 'Conta não encontrada.' };

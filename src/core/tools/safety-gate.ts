@@ -16,7 +16,9 @@ export class SafetyGate {
     context: ToolExecutionContext
   ): SafetyCheckResult {
     // Se a ferramenta não requer confirmação prévia, está liberada
-    if (!tool.requiresConfirmation) {
+    const needsConfirmation =
+      typeof tool.requiresConfirmation === 'function' ? tool.requiresConfirmation(params) : tool.requiresConfirmation;
+    if (!needsConfirmation) {
       return { allowed: true };
     }
 

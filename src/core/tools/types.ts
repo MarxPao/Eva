@@ -47,7 +47,13 @@ export interface ToolDefinition<TParams = any, TResult = any> {
   name: string;
   description: string;
   sensitivity: ToolSensitivityLevel;
-  requiresConfirmation: boolean;
+  /** Pode depender dos parâmetros, quando só algumas ações da ferramenta são sensíveis. */
+  requiresConfirmation: boolean | ((params: TParams) => boolean);
+  /**
+   * Roda antes da confirmação e não pode ter efeito. Troca o nome falado pelo alvo exato, para que
+   * o usuário confirme o que será feito, ou devolve uma resposta (ex: qual dos dois contatos?).
+   */
+  resolveTarget?: (params: TParams) => { params: TParams } | { response: TResult };
   schema: z.ZodType<TParams>;
   confirmationPrompt?: (params: TParams) => string;
   execute: (params: TParams, context: ToolExecutionContext) => Promise<TResult>;

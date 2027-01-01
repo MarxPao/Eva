@@ -246,19 +246,30 @@ export class ActionsStore extends EventEmitter {
     return all.find((c) => normSearch(c.nome) === q) || all.find((c) => normSearch(c.apelido) === q) || null;
   }
 
-  /** Melhor contato para uma ligação: nome exato, começo de uma palavra do nome ou apelido, ou telefone. */
-  public findContactBestMatch(query: string): ContactItem | null {
+  /**
+   * Contatos a que um nome falado pode se referir: o de nome ou apelido exato ou, na falta dele,
+   * todos os que têm uma palavra começando assim, ou o telefone. Mais de um significa ambiguidade.
+   */
+  public findContactCandidates(query: string): ContactItem[] {
     const q = normSearch(query);
-    if (!q) return null;
-    const startsWord = (text: string) => ` ${normSearch(text)}`.includes(` ${q}`);
-    const qDigits = query.replace(/\D+/g, '');
+    if (!q) return [];
     const all = this.listContacts();
-    return (
-      this.findContactExact(query) ||
-      all.find((c) => startsWord(c.nome) || startsWord(c.apelido)) ||
-      (qDigits.length >= 4 ? all.find((c) => c.telefone.includes(qDigits)) : undefined) ||
-      null
-    );
+    const byId = all.filter((c) => c.id === query);
+    if (byId.length > 0) return byId;
+    const byName = all.filter((c) => normSearch(c.nome) === q);
+    if (byName.length > 0) return byName;
+    const byNickname = all.filter((c) => normSearch(c.apelido) === q);
+    if (byNickname.length > 0) return byNickname;
+
+    const startsWord = (text: string) => ` ${normSearch(text)}`.includes(` ${q}`);
+    const partial = all.filter((c) => startsWord(c.nome) || startsWord(c.apelido));
+    if (partial.length > 0) return partial;
+    const qDigits = query.replace(/\D+/g, '');
+    return qDigits.length >= 4 ? all.filter((c) => c.telefone.includes(qDigits)) : [];
+  }
+
+  public findContactBestMatch(query: string): ContactItem | null {
+    return this.findContactCandidates(query)[0] ?? null;
   }
 
   public upsertContact(input: {
