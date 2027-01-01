@@ -192,3 +192,41 @@ describe('Nome ambíguo: pergunta em vez de escolher o primeiro', () => {
     expect((await run('gerenciar_contas', { acao: 'pagar', nome: 'cartão azul' })).data.sucesso).toBe(true);
   });
 });
+
+describe('Trocar dado que já existe', () => {
+  const add = (extra: object) => run('gerenciar_contatos', { acao: 'adicionar', ...extra });
+
+  it('telefone de contato existente: confirma mostrando o antigo e o novo', async () => {
+    expect((await add({ nome: 'Ana Lima', telefone: '11 90000-0001', apelido: 'Aninha' })).data.sucesso).toBe(true);
+
+    for (const nome of ['ana lima', 'aninha']) {
+      const asked = await add({ nome, telefone: '11 90000-0002' });
+      expect(asked.status).toBe('confirmation_required');
+      for (const text of ['Ana Lima', '(11) 90000-0001', '(11) 90000-0002']) {
+        expect(asked.confirmation?.prompt).toContain(text);
+      }
+      expect(actionsStore.listContacts()[0].telefoneFormatado).toBe('(11) 90000-0001');
+    }
+
+    await approve(await add({ nome: 'ana lima', telefone: '11 90000-0002' }));
+    expect(actionsStore.listContacts().map((c) => c.telefoneFormatado)).toEqual(['(11) 90000-0002']);
+  });
+
+  it('apelido existente também não é trocado em silêncio', async () => {
+    await add({ nome: 'Ana', telefone: '11 90000-0001', apelido: 'Aninha' });
+    const asked = await add({ nome: 'Ana', telefone: '11 90000-0001', apelido: 'Nana' });
+    expect(asked.confirmation?.prompt).toMatch(/Aninha.*Nana/);
+  });
+
+  it('contato novo, repetido igual ou só completado segue direto', async () => {
+    await add({ nome: 'Ana', telefone: '11 90000-0001' });
+    for (const extra of [
+      { nome: 'Ana Paula', telefone: '11 90000-0003' },
+      { nome: 'Ana', telefone: '(11) 90000-0001' },
+      { nome: 'Ana', telefone: '11 90000-0001', apelido: 'Nana' },
+    ]) {
+      expect((await add(extra)).data.sucesso).toBe(true);
+    }
+    expect(actionsStore.listContacts()).toHaveLength(2);
+  });
+});

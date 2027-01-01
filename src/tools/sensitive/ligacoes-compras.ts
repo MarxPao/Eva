@@ -153,17 +153,35 @@ function pickCallContact(name: string) {
   );
 }
 
+/** O que um "adicionar" trocaria em um contato já salvo; vazio para contato novo ou sem conflito. */
+function describeContactChanges(p: GerenciarContatosParams): { nome: string; changes: string[] } | null {
+  const existing = p.acao === 'adicionar' && p.nome && p.telefone ? actionsStore.findContactExact(p.nome) : null;
+  if (!existing) return null;
+  const changes: string[] = [];
+  const phone = normalizeBrazilianPhone(p.telefone!);
+  if (phone.digits && phone.digits !== existing.telefone) {
+    changes.push(`o telefone de ${existing.telefoneFormatado} para ${phone.formatted}`);
+  }
+  const nickname = p.apelido?.trim();
+  if (nickname && existing.apelido && nickname !== existing.apelido) {
+    changes.push(`o apelido de "${existing.apelido}" para "${nickname}"`);
+  }
+  return changes.length > 0 ? { nome: existing.nome, changes } : null;
+}
+
 export const gerenciarContatosTool: ToolDefinition<GerenciarContatosParams, any> = {
   name: 'gerenciar_contatos',
-  description: 'Adiciona, lista, busca ou remove contatos e telefones salvos localmente na agenda da EVA. Remover requer confirmação do usuário.',
+  description: 'Adiciona, lista, busca ou remove contatos e telefones salvos localmente na agenda da EVA. Remover ou trocar o telefone de um contato existente requer confirmação do usuário.',
   sensitivity: 'low',
-  requiresConfirmation: (p) => p.acao === 'remover' && !!p.nome,
+  requiresConfirmation: (p) => (p.acao === 'remover' && !!p.nome) || describeContactChanges(p) !== null,
   resolveTarget: (params) => {
     if (params.acao !== 'remover' || !params.nome) return { params };
     const picked = pickContact(params.nome, `Contato "${params.nome}" não encontrado na agenda.`);
     return 'target' in picked ? { params: { ...params, nome: picked.target.id } } : picked;
   },
   confirmationPrompt: (p) => {
+    const change = describeContactChanges(p);
+    if (change) return `${change.nome} já está na sua agenda. Posso trocar ${change.changes.join(' e ')}?`;
     const c = actionsStore.findContactCandidates(p.nome || '')[0];
     return c ? `Posso apagar o contato ${c.nome}, telefone ${c.telefoneFormatado}?` : 'Posso apagar o contato?';
   },

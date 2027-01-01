@@ -239,7 +239,7 @@ export class ActionsStore extends EventEmitter {
   }
 
   /** Contato cujo nome (ou, na falta dele, apelido) é exatamente o informado, sem contar acentos e maiúsculas. */
-  private findContactExact(name: string): ContactItem | null {
+  public findContactExact(name: string): ContactItem | null {
     const q = normSearch(name);
     if (!q) return null;
     const all = this.listContacts();
