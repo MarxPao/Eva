@@ -1,6 +1,9 @@
 import { EventEmitter } from 'events';
 import { DatabaseSync } from 'node:sqlite';
 import { evaStore } from './eva-store';
+import { formatDateIso, normalizeDatePt, normalizeTimePt, normSearch, pad2, parseWeekdaysPt } from './pt-datetime';
+
+export { formatDateIso, normalizeDatePt, normalizeTimePt };
 
 export interface CalendarEvent {
   id: string;
@@ -65,105 +68,6 @@ export interface BillItem {
   diasParaVencimento: number;
 }
 
-function normSearch(text: string): string {
-  return (text || '')
-    .toLowerCase()
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .trim();
-}
-
-function pad2(n: number): string {
-  return String(n).padStart(2, '0');
-}
-
-export function formatDateIso(d: Date): string {
-  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
-}
-
-/**
- * Converte expressões de data em pt-BR ("hoje", "amanhã", "dia 15", "10/12", "2026-12-10", "sexta")
- * para YYYY-MM-DD.
- */
-export function normalizeDatePt(raw: string, now: Date = new Date()): string {
-  const txt = normSearch(raw || 'hoje');
-  const base = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-
-  if (!txt || txt === 'hoje') return formatDateIso(base);
-  if (txt.includes('depois de amanha')) {
-    base.setDate(base.getDate() + 2);
-    return formatDateIso(base);
-  }
-  if (txt.includes('amanha')) {
-    base.setDate(base.getDate() + 1);
-    return formatDateIso(base);
-  }
-
-  // YYYY-MM-DD
-  const isoMatch = txt.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
-  if (isoMatch) {
-    return `${isoMatch[1]}-${pad2(Number(isoMatch[2]))}-${pad2(Number(isoMatch[3]))}`;
-  }
-
-  // DD/MM/YYYY ou DD/MM
-  const brMatch = txt.match(/(\d{1,2})[\/\-](\d{1,2})(?:[\/\-](\d{2,4}))?/);
-  if (brMatch) {
-    const day = Number(brMatch[1]);
-    const month = Number(brMatch[2]);
-    let year = brMatch[3] ? Number(brMatch[3]) : now.getFullYear();
-    if (year < 100) year += 2000;
-    const candidate = new Date(year, month - 1, day);
-    if (!brMatch[3] && candidate.getTime() < base.getTime()) {
-      candidate.setFullYear(candidate.getFullYear() + 1);
-    }
-    return formatDateIso(candidate);
-  }
-
-  // "dia 15"
-  const dayOnly = txt.match(/\bdia\s+(\d{1,2})\b/);
-  if (dayOnly) {
-    const day = Math.min(31, Math.max(1, Number(dayOnly[1])));
-    const candidate = new Date(now.getFullYear(), now.getMonth(), day);
-    if (candidate.getTime() < base.getTime()) {
-      candidate.setMonth(candidate.getMonth() + 1);
-    }
-    return formatDateIso(candidate);
-  }
-
-  // Dias da semana
-  const weekdays: Record<string, number> = {
-    domingo: 0,
-    segunda: 1,
-    terca: 2,
-    quarta: 3,
-    quinta: 4,
-    sexta: 5,
-    sabado: 6,
-  };
-  for (const [name, targetDow] of Object.entries(weekdays)) {
-    if (txt.includes(name)) {
-      let diff = (targetDow - base.getDay() + 7) % 7;
-      if (diff === 0) diff = 7;
-      base.setDate(base.getDate() + diff);
-      return formatDateIso(base);
-    }
-  }
-
-  return formatDateIso(base);
-}
-
-/**
- * Normaliza horários ("7h", "7h30", "07:30", "18:00") para HH:MM.
- */
-export function normalizeTimePt(raw: string): string {
-  const txt = (raw || '').trim().toLowerCase();
-  const m = txt.match(/(\d{1,2})(?::(\d{2})|h(\d{2})?)?/);
-  if (!m) return '09:00';
-  const h = Math.min(23, Math.max(0, Number(m[1])));
-  const min = Math.min(59, Math.max(0, Number(m[2] ?? m[3] ?? '0')));
-  return `${pad2(h)}:${pad2(min)}`;
-}
-
 /**
  * Converte durações em pt-BR ("5 minutos", "1h30", "45 segundos", "2m 30s", "1 hora e meia") para ms.
  */
@@ -202,13 +106,25 @@ function computeNextAlarmIso(horario: string, diasSemana: string, now: Date = ne
   if (candidate.getTime() <= now.getTime()) {
     candidate.setDate(candidate.getDate() + 1);
   }
-  const dNorm = normSearch(diasSemana);
-  if (dNorm === 'uteis' || dNorm.includes('util') || dNorm.includes('seg a sex')) {
-    while (candidate.getDay() === 0 || candidate.getDay() === 6) {
-      candidate.setDate(candidate.getDate() + 1);
-    }
+  const days = parseWeekdaysPt(diasSemana);
+  while (days && !days.has(candidate.getDay())) {
+    candidate.setDate(candidate.getDate() + 1);
   }
   return candidate.toISOString();
+}
+
+/**
+ * Procura por id, depois por nome exato e só então por parte do nome.
+ * Um pedido vazio não corresponde a nada: sem isso, apagar "" apagaria o primeiro item.
+ */
+function findItem<T extends { id: string }>(items: T[], idOrQuery: string, getName: (item: T) => string): T | undefined {
+  const q = normSearch(idOrQuery);
+  if (!q) return undefined;
+  return (
+    items.find((i) => i.id === idOrQuery) ||
+    items.find((i) => normSearch(getName(i)) === q) ||
+    items.find((i) => normSearch(getName(i)).includes(q))
+  );
 }
 
 export class LifeOsStore extends EventEmitter {
@@ -328,8 +244,14 @@ export class LifeOsStore extends EventEmitter {
         .all(targetIso) as any[];
     } else {
       rows = this.db
-        .prepare('SELECT id, titulo, data, hora, local, notas, criado_em FROM events ORDER BY data ASC, hora ASC LIMIT 60')
-        .all() as any[];
+        .prepare(
+          // Os próximos eventos têm prioridade; os passados mais recentes completam o limite.
+          `SELECT * FROM (
+             SELECT id, titulo, data, hora, local, notas, criado_em FROM events
+             ORDER BY data >= ?1 DESC, CASE WHEN data >= ?1 THEN data END ASC, data DESC, hora ASC LIMIT 60
+           ) ORDER BY data ASC, hora ASC`
+        )
+        .all(formatDateIso(now)) as any[];
     }
     return rows.map((r) => ({
       id: r.id,
@@ -349,9 +271,11 @@ export class LifeOsStore extends EventEmitter {
       this.notifyUpdate('events');
       return true;
     }
-    const q = normSearch(clean);
-    const all = this.listEvents();
-    const match = all.find((e) => normSearch(e.titulo).includes(q));
+    const rows = this.db.prepare('SELECT id, titulo FROM events ORDER BY data ASC, hora ASC').all() as Array<{
+      id: string;
+      titulo: string;
+    }>;
+    const match = findItem(rows, clean, (e) => e.titulo);
     if (!match) return false;
     this.db.prepare('DELETE FROM events WHERE id = ?').run(match.id);
     this.notifyUpdate('events');
@@ -410,10 +334,7 @@ export class LifeOsStore extends EventEmitter {
 
   public toggleAlarm(idOrQuery: string, forceActive?: boolean, now: Date = new Date()): AlarmItem | null {
     const all = this.listAlarms();
-    const q = normSearch(idOrQuery);
-    const target =
-      all.find((a) => a.id === idOrQuery) ||
-      all.find((a) => normSearch(a.rotulo).includes(q) || a.horario.includes(idOrQuery.trim()));
+    const target = findItem(all, idOrQuery, (a) => a.rotulo) || findItem(all, idOrQuery, (a) => a.horario);
     if (!target) return null;
 
     const nextActive = typeof forceActive === 'boolean' ? forceActive : !target.ativo;
@@ -427,10 +348,7 @@ export class LifeOsStore extends EventEmitter {
 
   public deleteAlarm(idOrQuery: string): boolean {
     const all = this.listAlarms();
-    const q = normSearch(idOrQuery);
-    const target =
-      all.find((a) => a.id === idOrQuery) ||
-      all.find((a) => normSearch(a.rotulo).includes(q) || a.horario.includes(idOrQuery.trim()));
+    const target = findItem(all, idOrQuery, (a) => a.rotulo) || findItem(all, idOrQuery, (a) => a.horario);
     if (!target) return false;
     this.db.prepare('DELETE FROM alarms WHERE id = ?').run(target.id);
     this.notifyUpdate('alarms');
@@ -520,9 +438,10 @@ export class LifeOsStore extends EventEmitter {
     const active = this.listTimers(false, now);
     if (active.length === 0) return null;
     const q = normSearch(idOrQuery || '');
-    const target = !q
-      ? active[0]
-      : active.find((t) => t.id === idOrQuery) || active.find((t) => normSearch(t.rotulo).includes(q)) || active[0];
+    const found = findItem(active, q ? idOrQuery! : '', (t) => t.rotulo);
+    // Um id que não está ativo é de um cronômetro já encerrado: não vale para outro.
+    if (!found && q.startsWith('tmr_')) return null;
+    const target = found || active[0];
 
     if (action === 'pausar' && target.status === 'rodando') {
       const rem = target.terminaEmIso ? Math.max(0, Date.parse(target.terminaEmIso) - now.getTime()) : target.restanteMs;
@@ -612,9 +531,7 @@ export class LifeOsStore extends EventEmitter {
     const all = this.listTasks(true);
     const q = normSearch(idOrQuery);
     const target =
-      all.find((t) => t.id === idOrQuery) ||
-      all.find((t) => normSearch(t.titulo) === q) ||
-      all.find((t) => normSearch(t.titulo).includes(q)) ||
+      findItem(all, idOrQuery, (t) => t.titulo) ||
       all.find((t) => q.split(/\s+/).filter((w) => w.length >= 3).some((w) => normSearch(t.titulo).includes(w)));
     if (!target) return null;
 
@@ -629,8 +546,7 @@ export class LifeOsStore extends EventEmitter {
 
   public deleteTask(idOrQuery: string): boolean {
     const all = this.listTasks(true);
-    const q = normSearch(idOrQuery);
-    const target = all.find((t) => t.id === idOrQuery) || all.find((t) => normSearch(t.titulo).includes(q));
+    const target = findItem(all, idOrQuery, (t) => t.titulo);
     if (!target) return false;
     this.db.prepare('DELETE FROM tasks WHERE id = ?').run(target.id);
     this.notifyUpdate('tasks');
@@ -673,11 +589,7 @@ export class LifeOsStore extends EventEmitter {
 
   public toggleShoppingItem(idOrQuery: string, comprado?: boolean): ShoppingItem | null {
     const all = this.listShoppingItems(true);
-    const q = normSearch(idOrQuery);
-    const target =
-      all.find((s) => s.id === idOrQuery) ||
-      all.find((s) => normSearch(s.item) === q) ||
-      all.find((s) => normSearch(s.item).includes(q));
+    const target = findItem(all, idOrQuery, (s) => s.item);
     if (!target) return null;
 
     const nextBought = typeof comprado === 'boolean' ? comprado : !target.comprado;
@@ -695,8 +607,7 @@ export class LifeOsStore extends EventEmitter {
 
   public deleteShoppingItem(idOrQuery: string): boolean {
     const all = this.listShoppingItems(true);
-    const q = normSearch(idOrQuery);
-    const target = all.find((s) => s.id === idOrQuery) || all.find((s) => normSearch(s.item).includes(q));
+    const target = findItem(all, idOrQuery, (s) => s.item);
     if (!target) return false;
     this.db.prepare('DELETE FROM shopping_items WHERE id = ?').run(target.id);
     this.notifyUpdate('shopping');
@@ -773,11 +684,7 @@ export class LifeOsStore extends EventEmitter {
 
   public payBill(idOrQuery: string, now: Date = new Date()): { paid: BillItem; nextRecurring?: BillItem } | null {
     const pending = this.listBills(false, now);
-    const q = normSearch(idOrQuery);
-    const target =
-      pending.find((b) => b.id === idOrQuery) ||
-      pending.find((b) => normSearch(b.nome) === q) ||
-      pending.find((b) => normSearch(b.nome).includes(q));
+    const target = findItem(pending, idOrQuery, (b) => b.nome);
     if (!target) return null;
 
     const pagoEm = now.toISOString();
@@ -786,7 +693,8 @@ export class LifeOsStore extends EventEmitter {
     let nextRecurring: BillItem | undefined;
     if (target.recorrente) {
       const [y, m, d] = target.vencimento.split('-').map(Number);
-      const nextDate = new Date(y, m, d); // mês seguinte
+      // Mês seguinte, no último dia quando ele não tem o dia do vencimento (ex: 31/01 -> 28/02).
+      const nextDate = new Date(y, m, Math.min(d, new Date(y, m + 1, 0).getDate()));
       nextRecurring = this.addBill({
         nome: target.nome,
         valor: target.valor,
@@ -806,8 +714,7 @@ export class LifeOsStore extends EventEmitter {
 
   public deleteBill(idOrQuery: string): boolean {
     const all = this.listBills(true);
-    const q = normSearch(idOrQuery);
-    const target = all.find((b) => b.id === idOrQuery) || all.find((b) => normSearch(b.nome).includes(q));
+    const target = findItem(all, idOrQuery, (b) => b.nome);
     if (!target) return false;
     this.db.prepare('DELETE FROM bills WHERE id = ?').run(target.id);
     this.notifyUpdate('bills');

@@ -24,6 +24,42 @@ describe('parseReminderTime', () => {
     expect(tomorrow?.getHours()).toBe(9);
     expect(tomorrow?.getMinutes()).toBe(0);
   });
+
+  const at = (y: number, m: number, d: number, h: number, min = 0) => new Date(y, m - 1, d, h, min).getTime();
+
+  it('"amanhã" vale também quando o horário ainda não passou hoje', () => {
+    const morning = new Date(2026, 10, 27, 8, 0); // sexta-feira
+    expect(parseReminderTime('amanhã às 9h', morning)?.getTime()).toBe(at(2026, 11, 28, 9));
+    expect(parseReminderTime('amanha às 9h', morning)?.getTime()).toBe(at(2026, 11, 28, 9));
+    expect(parseReminderTime('depois de amanhã às 9h', morning)?.getTime()).toBe(at(2026, 11, 29, 9));
+  });
+
+  it('respeita o dia pedido em vez de usar o próximo horário', () => {
+    expect(parseReminderTime('segunda às 18h', base)?.getTime()).toBe(at(2026, 11, 30, 18));
+    expect(parseReminderTime('dia 5 às 18:30', base)?.getTime()).toBe(at(2026, 12, 5, 18, 30));
+    expect(parseReminderTime('10/12 às 15h', base)?.getTime()).toBe(at(2026, 12, 10, 15));
+    expect(parseReminderTime('2026-12-10 15:00', base)?.getTime()).toBe(at(2026, 12, 10, 15));
+    expect(parseReminderTime('2026-12-10T15:00:00', base)?.getTime()).toBe(at(2026, 12, 10, 15));
+    expect(parseReminderTime('2026-12-10T15:00:00Z', base)?.toISOString()).toBe('2026-12-10T15:00:00.000Z');
+    expect(parseReminderTime('2026-11-01 15:00', base)).toBeNull(); // já passou
+  });
+
+  it('entende o período do dia e durações por extenso', () => {
+    expect(parseReminderTime('às 9 da noite', base)?.getTime()).toBe(at(2026, 11, 27, 21));
+    expect(parseReminderTime('amanhã às 3h da tarde', base)?.getTime()).toBe(at(2026, 11, 28, 15));
+    expect(parseReminderTime('amanhã ao meio-dia', base)?.getTime()).toBe(at(2026, 11, 28, 12));
+    expect(parseReminderTime('daqui a uma hora', base)?.getTime()).toBe(base.getTime() + 3_600_000);
+    expect(parseReminderTime('daqui a meia hora', base)?.getTime()).toBe(base.getTime() + 1_800_000);
+    expect(parseReminderTime('daqui a 2 dias', base)?.getTime()).toBe(at(2026, 11, 29, 14));
+    expect(parseReminderTime('qualquer hora', base)).toBeNull();
+    expect(parseReminderTime('9 da noite', base)?.getTime()).toBe(at(2026, 11, 27, 21));
+  });
+
+  it('o dia da semana de hoje vale para hoje se o horário ainda não passou', () => {
+    expect(parseReminderTime('sexta às 18h', base)?.getTime()).toBe(at(2026, 11, 27, 18));
+    expect(parseReminderTime('sexta que vem às 18h', base)?.getTime()).toBe(at(2026, 12, 4, 18));
+    expect(parseReminderTime('sexta às 9h', base)?.getTime()).toBe(at(2026, 12, 4, 9));
+  });
 });
 
 describe('EvaStore persistência, histórico e lembretes', () => {

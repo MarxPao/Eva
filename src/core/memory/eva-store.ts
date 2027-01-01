@@ -2,6 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import { DatabaseSync } from 'node:sqlite';
 import { ChatMessage } from '../providers/types';
+import { mentionsDatePt, normalizeDatePt, normSearch, parseClockPt, parseWeekdaysPt } from './pt-datetime';
 
 export interface StoredFact {
   value: string;
@@ -169,19 +170,36 @@ function buildLocalCompactedSummary(messages: StoredMessageRecord[]): { summary:
 /**
  * Converte expressões temporais em português para um timestamp futuro.
  * Suporta formatos relativos ("daqui a 5 minutos", "em 30 segundos", "em 2h")
- * e horários ("às 18:30", "18h30", "amanhã às 9h").
+ * e horários, com ou sem dia ("às 18:30", "9 da noite", "amanhã às 9h", "sexta às 18h", "10/12 às 15h").
  */
 export function parseReminderTime(quando: string, now: Date = new Date()): Date | null {
-  const text = (quando || '').trim().toLowerCase();
+  const text = normSearch(quando);
   if (!text) return null;
 
+  // ISO com fuso explícito já é um instante exato
+  if (/^\d{4}-\d{2}-\d{2}t\d{2}:\d{2}.*(z|[+-]\d{2}:\d{2})$/.test(text)) {
+    const exact = new Date(text.toUpperCase());
+    return exact.getTime() > now.getTime() ? exact : null;
+  }
+
+  if (/\b(?:em|daqui(?:\s+a)?)\s+meia\s+hora\b/.test(text)) {
+    return new Date(now.getTime() + 30 * 60_000);
+  }
   const relMatch = text.match(
-    /(?:em|daqui(?:\s+a)?)\s+(\d+)\s*(segundos?|seg|s|minutos?|min|m|horas?|h)\b/i
+    /\b(?:em|daqui(?:\s+a)?)\s+(\d+|uma?)\s*(segundos?|seg|s|minutos?|min|m|horas?|h|dias?)\b/
   );
   if (relMatch) {
-    const amount = Number(relMatch[1]);
-    const unit = relMatch[2].toLowerCase();
+    const amount = relMatch[1].startsWith('u') ? 1 : Number(relMatch[1]);
+    const unit = relMatch[2];
     if (!Number.isFinite(amount) || amount <= 0) return null;
+
+    if (unit.startsWith('d')) {
+      const target = new Date(now.getTime());
+      target.setDate(target.getDate() + amount);
+      const clock = parseClockPt(text.slice(relMatch.index! + relMatch[0].length));
+      if (clock) target.setHours(clock.hour, clock.minute, 0, 0);
+      return target;
+    }
 
     let multiplierMs = 60_000;
     if (unit.startsWith('s')) multiplierMs = 1_000;
@@ -190,25 +208,23 @@ export function parseReminderTime(quando: string, now: Date = new Date()): Date 
     return new Date(now.getTime() + amount * multiplierMs);
   }
 
-  const isTomorrow = /\bamanh[ãa]\b/i.test(text);
-  const clockMatch = text.match(/(?:[àa]s\s+)?(\d{1,2})(?::(\d{2})|h(\d{2})?)(?:\b|$)/i);
-  if (clockMatch) {
-    const hour = Number(clockMatch[1]);
-    const minute = Number(clockMatch[2] ?? clockMatch[3] ?? '0');
-    if (hour < 0 || hour > 23 || minute < 0 || minute > 59) return null;
+  const clock = parseClockPt(text);
+  if (!clock) return null;
 
-    const target = new Date(now.getTime());
-    target.setHours(hour, minute, 0, 0);
-
-    if (isTomorrow) {
-      target.setDate(target.getDate() + 1);
-    } else if (target.getTime() <= now.getTime()) {
-      target.setDate(target.getDate() + 1);
-    }
-    return target;
+  if (mentionsDatePt(text)) {
+    const [year, month, day] = normalizeDatePt(text, now).split('-').map(Number);
+    const target = new Date(year, month - 1, day, clock.hour, clock.minute, 0, 0);
+    // "sexta às 18h" dito na própria sexta, antes das 18h, é hoje; "sexta que vem" não.
+    const today = new Date(now.getFullYear(), now.getMonth(), now.getDate(), clock.hour, clock.minute);
+    const isWeekday = parseWeekdaysPt(text)?.has(now.getDay()) && !/\d\/\d|\bdia\s+\d|que vem|proxim|amanha/.test(text);
+    if (isWeekday && today.getTime() > now.getTime()) return today;
+    return target.getTime() > now.getTime() ? target : null;
   }
 
-  return null;
+  const target = new Date(now.getTime());
+  target.setHours(clock.hour, clock.minute, 0, 0);
+  if (target.getTime() <= now.getTime()) target.setDate(target.getDate() + 1);
+  return target;
 }
 
 export class EvaStore {
