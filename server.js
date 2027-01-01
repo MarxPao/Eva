@@ -68,11 +68,6 @@ const server = http.createServer(async (req, res) => {
   const urlObj = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
   const pathname = urlObj.pathname;
 
-  // CORS headers para flexibilidade
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
-
   if (req.method === 'OPTIONS') {
     res.writeHead(204);
     res.end();
@@ -225,8 +220,13 @@ const server = http.createServer(async (req, res) => {
   // =========================================================================
   // Arquivos Estáticos (index.html, etc.)
   // =========================================================================
-  let reqPath = pathname === '/' ? '/index.html' : pathname;
-  const filePath = path.join(__dirname, reqPath);
+  // Só a página: a pasta do projeto também guarda .env e data/.
+  if (pathname !== '/' && pathname !== '/index.html') {
+    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('404 Não encontrado');
+    return;
+  }
+  const filePath = path.join(__dirname, 'index.html');
 
   fs.readFile(filePath, (err, data) => {
     if (err) {

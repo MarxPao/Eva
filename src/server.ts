@@ -28,6 +28,7 @@ console.error = (...args: any[]) => {
 };
 
 import { createDefaultVoicePipeline } from './pipeline';
+import { createProtectedServer, escapeHtml } from './server-security';
 import { ChatMessage } from './core/providers/types';
 import { ConfirmationRequest } from './core/tools/types';
 import { isWhisperNoise } from './core/agent/whisper-filter';
@@ -102,18 +103,6 @@ const voicePipeline = createDefaultVoicePipeline({
   geminiModel: GEMINI_MODEL,
   deepgramApiKeys: DEEPGRAM_API_KEYS,
 });
-
-const MIME_TYPES: Record<string, string> = {
-  '.html': 'text/html; charset=utf-8',
-  '.js': 'text/javascript; charset=utf-8',
-  '.css': 'text/css; charset=utf-8',
-  '.json': 'application/json; charset=utf-8',
-  '.png': 'image/png',
-  '.jpg': 'image/jpeg',
-  '.svg': 'image/svg+xml',
-  '.mp3': 'audio/mpeg',
-  '.wav': 'audio/wav',
-};
 
 declare const WebSocket: any;
 
@@ -1161,23 +1150,8 @@ function startEsp32Bridge() {
 // Inicia a ponte do ESP32 automaticamente
 startEsp32Bridge();
 
-function parseBody(req: http.IncomingMessage): Promise<Buffer> {
-  return new Promise((resolve, reject) => {
-    const chunks: Buffer[] = [];
-    req.on('data', (chunk) => chunks.push(chunk));
-    req.on('end', () => resolve(Buffer.concat(chunks)));
-    req.on('error', reject);
-  });
-}
-
-const server = http.createServer(async (req, res) => {
-  const urlObj = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+const server = createProtectedServer(async (req, res, urlObj, requestBody) => {
   const pathname = urlObj.pathname;
-
-  // Headers de CORS
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
 
   if (req.method === 'OPTIONS') {
     res.writeHead(204);
@@ -1193,7 +1167,6 @@ const server = http.createServer(async (req, res) => {
       'Content-Type': 'text/event-stream',
       'Cache-Control': 'no-cache, no-transform',
       'Connection': 'keep-alive',
-      'Access-Control-Allow-Origin': '*',
     });
 
     res.write(`data: ${JSON.stringify({ type: 'init', connected: isEspWsConnected, ip: ESP32_IP })}\n\n`);
@@ -1210,7 +1183,7 @@ const server = http.createServer(async (req, res) => {
   // =========================================================================
   if (pathname === '/api/esp32/reconnect' && req.method === 'POST') {
     try {
-      const rawBody = await parseBody(req);
+      const rawBody = requestBody;
       const body = rawBody.length > 0 ? JSON.parse(rawBody.toString('utf8')) : {};
       const requestedIp = String(body.ip || '').trim();
       if (requestedIp && /^[0-9]{1,3}(\.[0-9]{1,3}){3}$/.test(requestedIp)) {
@@ -1250,7 +1223,7 @@ const server = http.createServer(async (req, res) => {
 
   if (pathname === '/api/esp32/listen-mode' && req.method === 'POST') {
     try {
-      const rawBody = await parseBody(req);
+      const rawBody = requestBody;
       const body = rawBody.length > 0 ? JSON.parse(rawBody.toString('utf8')) : {};
       const action = String(body.action || '');
       if (action === 'start_long') {
@@ -1294,7 +1267,7 @@ const server = http.createServer(async (req, res) => {
 
   if (pathname === '/api/esp32/tuning' && req.method === 'POST') {
     try {
-      const rawBody = await parseBody(req);
+      const rawBody = requestBody;
       const body = rawBody.length > 0 ? JSON.parse(rawBody.toString('utf8')) : {};
       audioTuning = body.reset ? { ...AUDIO_TUNING_DEFAULTS } : sanitizeAudioTuning(body, audioTuning);
       saveAudioTuning();
@@ -1311,7 +1284,7 @@ const server = http.createServer(async (req, res) => {
 
   if (pathname === '/api/esp32/volume' && req.method === 'POST') {
     try {
-      const rawBody = await parseBody(req);
+      const rawBody = requestBody;
       const body = rawBody.length > 0 ? JSON.parse(rawBody.toString('utf8')) : {};
       const gain = Math.max(0.05, Math.min(0.85, Number(body.gain ?? 0.22)));
       if (!espWsClient || !isEspWsConnected) {
@@ -1331,7 +1304,7 @@ const server = http.createServer(async (req, res) => {
 
   if (pathname === '/api/esp32/speaker-test' && req.method === 'POST') {
     try {
-      const rawBody = await parseBody(req);
+      const rawBody = requestBody;
       const body = rawBody.length > 0 ? JSON.parse(rawBody.toString('utf8')) : {};
       if (!espWsClient || !isEspWsConnected) {
         res.writeHead(503, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -1382,7 +1355,7 @@ const server = http.createServer(async (req, res) => {
 
   if (pathname === '/api/auth/youtube/config' && req.method === 'POST') {
     try {
-      const rawBody = await parseBody(req);
+      const rawBody = requestBody;
       const body = JSON.parse(rawBody.toString('utf8') || '{}');
       const status = youtubeOAuth.saveClientCredentials(String(body.clientId || ''), String(body.clientSecret || ''));
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -1401,7 +1374,7 @@ const server = http.createServer(async (req, res) => {
       res.end();
     } catch (err: any) {
       res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
-      res.end(`<html><body style="font-family:sans-serif;background:#0b0f14;color:#f1f5f9;padding:32px;"><h2>Configuração necessária</h2><p>${String(err?.message || 'Configure Client ID e Client Secret na aba Mídia → Minha Conta YT.')}</p><a href="/" style="color:#38bdf8;">Voltar para a EVA</a></body></html>`);
+      res.end(`<html><body style="font-family:sans-serif;background:#0b0f14;color:#f1f5f9;padding:32px;"><h2>Configuração necessária</h2><p>${escapeHtml(String(err?.message || 'Configure Client ID e Client Secret na aba Mídia → Minha Conta YT.'))}</p><a href="/" style="color:#38bdf8;">Voltar para a EVA</a></body></html>`);
     }
     return;
   }
@@ -1414,17 +1387,17 @@ const server = http.createServer(async (req, res) => {
 
     if (oauthErr || !code) {
       res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
-      res.end(`<html><body style="font-family:sans-serif;background:#0b0f14;color:#f1f5f9;padding:32px;"><h2>Login cancelado</h2><p>${oauthErr || 'Código OAuth não recebido.'}</p><script>setTimeout(()=>window.close(),2200);</script></body></html>`);
+      res.end(`<html><body style="font-family:sans-serif;background:#0b0f14;color:#f1f5f9;padding:32px;"><h2>Login cancelado</h2><p>${escapeHtml(oauthErr || 'Código OAuth não recebido.')}</p><script>setTimeout(()=>window.close(),2200);</script></body></html>`);
       return;
     }
 
     try {
       const status = await youtubeOAuth.handleCallback(code, state);
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-      res.end(`<html><body style="font-family:sans-serif;background:#0b0f14;color:#f1f5f9;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;"><div style="text-align:center;"><h2>✓ Conta YouTube conectada!</h2><p style="color:#94a3b8;">${status.account?.name || 'YouTube'} vinculado localmente à EVA.</p><p style="font-size:13px;color:#64748b;">Esta janela fechará automaticamente...</p></div><script>if(window.opener){window.opener.postMessage({type:'eva_yt_auth_ok'},'*');setTimeout(()=>window.close(),1000);}else{setTimeout(()=>window.location.href='/',1000);}</script></body></html>`);
+      res.end(`<html><body style="font-family:sans-serif;background:#0b0f14;color:#f1f5f9;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;"><div style="text-align:center;"><h2>✓ Conta YouTube conectada!</h2><p style="color:#94a3b8;">${escapeHtml(status.account?.name || 'YouTube')} vinculado localmente à EVA.</p><p style="font-size:13px;color:#64748b;">Esta janela fechará automaticamente...</p></div><script>if(window.opener){window.opener.postMessage({type:'eva_yt_auth_ok'},'*');setTimeout(()=>window.close(),1000);}else{setTimeout(()=>window.location.href='/',1000);}</script></body></html>`);
     } catch (err: any) {
       res.writeHead(500, { 'Content-Type': 'text/html; charset=utf-8' });
-      res.end(`<html><body style="font-family:sans-serif;background:#0b0f14;color:#f1f5f9;padding:32px;"><h2>Erro ao conectar YouTube</h2><p>${String(err?.message || err)}</p><a href="/" style="color:#38bdf8;">Voltar para a EVA</a></body></html>`);
+      res.end(`<html><body style="font-family:sans-serif;background:#0b0f14;color:#f1f5f9;padding:32px;"><h2>Erro ao conectar YouTube</h2><p>${escapeHtml(String(err?.message || err))}</p><a href="/" style="color:#38bdf8;">Voltar para a EVA</a></body></html>`);
     }
     return;
   }
@@ -1527,7 +1500,7 @@ const server = http.createServer(async (req, res) => {
 
   if (pathname === '/api/media/play-batch' && req.method === 'POST') {
     try {
-      const rawBody = await parseBody(req);
+      const rawBody = requestBody;
       const body = JSON.parse(rawBody.toString('utf8') || '{}');
       const tracks = Array.isArray(body.tracks) ? body.tracks.filter((t: any) => t?.videoId) : [];
       if (tracks.length === 0) {
@@ -1547,7 +1520,7 @@ const server = http.createServer(async (req, res) => {
 
   if (pathname === '/api/media/channels/toggle' && req.method === 'POST') {
     try {
-      const rawBody = await parseBody(req);
+      const rawBody = requestBody;
       const body = JSON.parse(rawBody.toString('utf8') || '{}');
       const resToggle = actionsStore.toggleChannel(String(body.name || ''), String(body.thumbnail || ''), String(body.category || 'Artista / Canal'));
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -1561,7 +1534,7 @@ const server = http.createServer(async (req, res) => {
 
   if (pathname === '/api/media/playlists' && req.method === 'POST') {
     try {
-      const rawBody = await parseBody(req);
+      const rawBody = requestBody;
       const body = JSON.parse(rawBody.toString('utf8') || '{}');
       const playlist = actionsStore.createPlaylist(String(body.nome || ''));
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -1575,7 +1548,7 @@ const server = http.createServer(async (req, res) => {
 
   if (pathname === '/api/media/playlists' && req.method === 'DELETE') {
     try {
-      const rawBody = await parseBody(req);
+      const rawBody = requestBody;
       const body = JSON.parse(rawBody.toString('utf8') || '{}');
       const deleted = actionsStore.deletePlaylist(String(body.id || ''));
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -1589,7 +1562,7 @@ const server = http.createServer(async (req, res) => {
 
   if (pathname === '/api/media/playlists/track' && req.method === 'POST') {
     try {
-      const rawBody = await parseBody(req);
+      const rawBody = requestBody;
       const body = JSON.parse(rawBody.toString('utf8') || '{}');
       const playlists = actionsStore.addTrackToPlaylist(String(body.playlistId || ''), body.track);
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -1603,7 +1576,7 @@ const server = http.createServer(async (req, res) => {
 
   if (pathname === '/api/media/playlists/track' && req.method === 'DELETE') {
     try {
-      const rawBody = await parseBody(req);
+      const rawBody = requestBody;
       const body = JSON.parse(rawBody.toString('utf8') || '{}');
       const playlists = actionsStore.removeTrackFromPlaylist(String(body.playlistId || ''), String(body.videoId || ''));
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -1617,7 +1590,7 @@ const server = http.createServer(async (req, res) => {
 
   if (pathname === '/api/media/import-playlist' && req.method === 'POST') {
     try {
-      const rawBody = await parseBody(req);
+      const rawBody = requestBody;
       const body = JSON.parse(rawBody.toString('utf8') || '{}');
       const urlOrId = String(body.url || body.listId || '').trim();
       const autoPlay = Boolean(body.play);
@@ -1652,7 +1625,7 @@ const server = http.createServer(async (req, res) => {
 
   if (pathname === '/api/media/import-channels' && req.method === 'POST') {
     try {
-      const rawBody = await parseBody(req);
+      const rawBody = requestBody;
       const body = JSON.parse(rawBody.toString('utf8') || '{}');
       const rawNames: string[] = Array.isArray(body.channels) ? body.channels : [];
       const existingLower = new Set(actionsStore.listChannels().map((c) => c.name.toLowerCase()));
@@ -1702,7 +1675,7 @@ const server = http.createServer(async (req, res) => {
 
   if (pathname === '/api/media/play' && req.method === 'POST') {
     try {
-      const rawBody = await parseBody(req);
+      const rawBody = requestBody;
       const body = JSON.parse(rawBody.toString('utf8') || '{}');
       const mode = body.mode === 'fila' ? 'fila' : 'agora';
 
@@ -1745,7 +1718,7 @@ const server = http.createServer(async (req, res) => {
 
   if (pathname === '/api/media/favorites/toggle' && req.method === 'POST') {
     try {
-      const rawBody = await parseBody(req);
+      const rawBody = requestBody;
       const body = JSON.parse(rawBody.toString('utf8') || '{}');
       const track = body.track || mediaController.getSnapshot().currentTrack;
       if (!track || !track.videoId) {
@@ -1765,7 +1738,7 @@ const server = http.createServer(async (req, res) => {
 
   if (pathname === '/api/media/control' && req.method === 'POST') {
     try {
-      const rawBody = await parseBody(req);
+      const rawBody = requestBody;
       const body = JSON.parse(rawBody.toString('utf8') || '{}');
       const action = String(body.action || '');
       let snapshot = mediaController.getSnapshot();
@@ -1834,7 +1807,7 @@ const server = http.createServer(async (req, res) => {
 
   if (pathname === '/api/actions/contacts' && req.method === 'POST') {
     try {
-      const rawBody = await parseBody(req);
+      const rawBody = requestBody;
       const body = JSON.parse(rawBody.toString('utf8') || '{}');
       const contact = actionsStore.upsertContact({
         nome: String(body.nome || ''),
@@ -1854,7 +1827,7 @@ const server = http.createServer(async (req, res) => {
 
   if (pathname === '/api/actions/contacts' && req.method === 'DELETE') {
     try {
-      const rawBody = await parseBody(req);
+      const rawBody = requestBody;
       const body = JSON.parse(rawBody.toString('utf8') || '{}');
       const removed = actionsStore.removeContact(String(body.id || body.nome || ''));
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -1868,7 +1841,7 @@ const server = http.createServer(async (req, res) => {
 
   if (pathname === '/api/actions/call' && req.method === 'POST') {
     try {
-      const rawBody = await parseBody(req);
+      const rawBody = requestBody;
       const body = JSON.parse(rawBody.toString('utf8') || '{}');
       const result = await realizarLigacaoTool.execute(
         {
@@ -1889,7 +1862,7 @@ const server = http.createServer(async (req, res) => {
 
   if (pathname === '/api/actions/shop' && req.method === 'POST') {
     try {
-      const rawBody = await parseBody(req);
+      const rawBody = requestBody;
       const body = JSON.parse(rawBody.toString('utf8') || '{}');
       const result = await acionarCompraAppTool.execute(
         {
@@ -1929,7 +1902,7 @@ const server = http.createServer(async (req, res) => {
 
   if (pathname === '/api/memory/compact' && req.method === 'POST') {
     try {
-      const rawBody = await parseBody(req);
+      const rawBody = requestBody;
       const body = rawBody.length > 0 ? JSON.parse(rawBody.toString('utf8')) : {};
       const keepRecent = typeof body.keepRecent === 'number' ? body.keepRecent : 6;
       const block = evaStore.compactNow(keepRecent);
@@ -1991,7 +1964,7 @@ const server = http.createServer(async (req, res) => {
     try {
       const sub = pathname.slice('/api/life/'.length);
       const idParam = urlObj.searchParams.get('id') || '';
-      const rawBody = req.method === 'POST' ? await parseBody(req) : Buffer.alloc(0);
+      const rawBody = req.method === 'POST' ? requestBody : Buffer.alloc(0);
       const body = rawBody.length > 0 ? JSON.parse(rawBody.toString('utf8')) : {};
 
       if (sub === 'events' && req.method === 'POST') {
@@ -2147,7 +2120,7 @@ const server = http.createServer(async (req, res) => {
   // =========================================================================
   if (pathname === '/api/speaker/state' && req.method === 'POST') {
     try {
-      const rawBody = await parseBody(req);
+      const rawBody = requestBody;
       const body = JSON.parse(rawBody.toString('utf8') || '{}');
       const speaking = !!body.speaking;
       const durationMs = body.durationMs ? Number(body.durationMs) : undefined;
@@ -2179,7 +2152,7 @@ const server = http.createServer(async (req, res) => {
   // =========================================================================
   if (pathname === '/api/interrupt' && req.method === 'POST') {
     try {
-      const rawBody = await parseBody(req);
+      const rawBody = requestBody;
       const body = JSON.parse(rawBody.toString('utf8') || '{}');
       const resInterruption = interruptActiveInteraction(body.prompt);
       res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -2196,7 +2169,7 @@ const server = http.createServer(async (req, res) => {
   // =========================================================================
   if (pathname === '/api/chat' && req.method === 'POST') {
     try {
-      const rawBody = await parseBody(req);
+      const rawBody = requestBody;
       const body = JSON.parse(rawBody.toString('utf8') || '{}');
       const message: string = body.message || '';
       const history: ChatMessage[] =
@@ -2337,7 +2310,7 @@ const server = http.createServer(async (req, res) => {
     try {
       let text = '';
       if (req.method === 'POST') {
-        const rawBody = await parseBody(req);
+        const rawBody = requestBody;
         const parsed = JSON.parse(rawBody.toString('utf8') || '{}');
         text = parsed.text || '';
       } else {
@@ -2390,7 +2363,7 @@ const server = http.createServer(async (req, res) => {
   // =========================================================================
   if ((pathname === '/api/transcribe' || pathname === '/api/stt') && req.method === 'POST') {
     try {
-      const audioBuffer = await parseBody(req);
+      const audioBuffer = requestBody;
       if (!audioBuffer || audioBuffer.length === 0) {
         res.writeHead(400, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: 'Buffer de áudio vazio' }));
@@ -2430,7 +2403,7 @@ const server = http.createServer(async (req, res) => {
   // =========================================================================
   if (pathname === '/api/pipeline/voice' && req.method === 'POST') {
     try {
-      let audioBuffer = await parseBody(req);
+      let audioBuffer = requestBody;
       if (!audioBuffer || audioBuffer.length < 100) {
         res.writeHead(400, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: 'Buffer de áudio vazio ou insuficiente' }));
@@ -2469,23 +2442,23 @@ const server = http.createServer(async (req, res) => {
   }
 
   // =========================================================================
-  // Servir Arquivos Estáticos (index.html, etc.)
+  // Página da EVA. É o único arquivo servido: a pasta do projeto também guarda
+  // .env e data/, que nunca podem sair pela rede.
   // =========================================================================
-  let reqPath = pathname === '/' ? '/index.html' : pathname;
-  const filePath = path.join(__dirname, '..', reqPath);
+  if (pathname !== '/' && pathname !== '/index.html') {
+    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('404 Não Encontrado');
+    return;
+  }
 
-  fs.stat(filePath, (err, stats) => {
-    if (err || !stats.isFile()) {
+  fs.readFile(path.join(__dirname, '..', 'index.html'), (err, page) => {
+    if (err) {
       res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
       res.end('404 Não Encontrado');
       return;
     }
-
-    const ext = path.extname(filePath).toLowerCase();
-    const contentType = MIME_TYPES[ext] || 'application/octet-stream';
-
-    res.writeHead(200, { 'Content-Type': contentType });
-    fs.createReadStream(filePath).pipe(res);
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end(page);
   });
 });
 
