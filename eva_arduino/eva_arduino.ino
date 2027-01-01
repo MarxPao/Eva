@@ -27,8 +27,12 @@
 #include <math.h>
 
 // Configurações de Rede
-const char* WIFI_SSID = "CLSMA";
-const char* WIFI_PASS = "girassol";
+// Credenciais de Wi-Fi: ficam em secrets.h, que o git ignora.
+#if __has_include("secrets.h")
+#include "secrets.h"
+#else
+#error "Falta o arquivo secrets.h: copie secrets.example.h para secrets.h na pasta deste sketch e preencha WIFI_SSID e WIFI_PASS."
+#endif
 // IP do PC descoberto automaticamente: quando o app conecta no WebSocket da placa,
 // a placa passa a enviar a voz para o IP de quem conectou (sem IP fixo no código).
 String SERVER_VOICE_URL = "http://192.168.2.102:8080/api/pipeline/voice";

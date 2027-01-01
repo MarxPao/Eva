@@ -26,8 +26,12 @@
 #include <math.h>
 
 // Configurações de Rede
-const char* WIFI_SSID = "CLSMA";
-const char* WIFI_PASS = "girassol";
+// Credenciais de Wi-Fi: ficam em secrets.h, que o git ignora.
+#if __has_include("secrets.h")
+#include "secrets.h"
+#else
+#error "Falta o arquivo secrets.h: copie secrets.example.h para secrets.h na pasta deste sketch e preencha WIFI_SSID e WIFI_PASS."
+#endif
 const char* SERVER_VOICE_URL = "http://192.168.2.104:8080/api/pipeline/voice";
 
 // Pinos Microfone I2S (RX)

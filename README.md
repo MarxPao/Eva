@@ -28,7 +28,7 @@ Página única sem dependências externas:
   - Indicador de nível e suporte visual para wake-word.
 
 ### Como rodar:
-Basta abrir o arquivo [index.html](file:///c:/Users/rafae/Documents/antigravity/wise-pascal/index.html) em qualquer navegador moderno (Chrome, Edge, Firefox, Safari).
+Basta abrir o arquivo [index.html](index.html) em qualquer navegador moderno (Chrome, Edge, Firefox, Safari).
 
 ---
 
@@ -59,15 +59,11 @@ Basta abrir o arquivo [index.html](file:///c:/Users/rafae/Documents/antigravity/
 3. Selecione a placa **ESP32S3 Dev Module**.
 
 ### Passo a passo para gravação:
-1. Abra [eva_arduino.ino](file:///c:/Users/rafae/Documents/antigravity/wise-pascal/eva_arduino.ino).
-2. Modifique as linhas com suas credenciais de Wi-Fi:
-   ```cpp
-   const char* WIFI_SSID = "SEU_WIFI";
-   const char* WIFI_PASS = "SUA_SENHA";
-   ```
+1. Abra [eva_arduino.ino](eva_arduino.ino).
+2. Copie `secrets.example.h` para `secrets.h` na pasta do sketch e preencha `WIFI_SSID` e `WIFI_PASS`. O `secrets.h` é ignorado pelo git.
 3. Compile e envie para o ESP32-S3.
 4. Abra o Monitor Serial a `115200` bauds.
-5. Copie o IP exibido (ex: `192.168.0.42`) e cole no campo de IP no [index.html](file:///c:/Users/rafae/Documents/antigravity/wise-pascal/index.html).
+5. Copie o IP exibido (ex: `192.168.0.42`) e cole no campo de IP no [index.html](index.html).
 
 ---
 

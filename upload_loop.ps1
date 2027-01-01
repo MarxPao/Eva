@@ -1,4 +1,4 @@
-$esptool = "C:\Users\rafae\AppData\Local\Arduino15\packages\esp32\tools\esptool_py\5.3.0\esptool.exe"
+$esptool = "$env:LOCALAPPDATA\Arduino15\packages\esp32\tools\esptool_py\5.3.0\esptool.exe"
 $arduino = "C:\Program Files\Arduino CLI\arduino-cli.exe"
 
 Write-Host "Monitorando COM5 para gravação (60 segundos)..."
