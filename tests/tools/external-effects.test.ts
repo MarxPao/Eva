@@ -12,6 +12,7 @@ vi.mock('child_process', async (original) => ({
 
 import { AgentEngine } from '../../src/core/agent/agent-engine';
 import { actionsStore } from '../../src/core/memory/actions-store';
+import { evaStore } from '../../src/core/memory/eva-store';
 import { lifeOsStore } from '../../src/core/memory/life-os-store';
 import { FallbackOrchestrator } from '../../src/core/providers/fallback-orchestrator';
 import { LLMCompletionResult, LLMProvider } from '../../src/core/providers/types';
@@ -228,5 +229,35 @@ describe('Trocar dado que já existe', () => {
       expect((await add(extra)).data.sucesso).toBe(true);
     }
     expect(actionsStore.listContacts()).toHaveLength(2);
+  });
+
+  it('evento, conta e lembrete de mesmo nome criam outro item, sem tocar no anterior', async () => {
+    await run('gerenciar_eventos', { acao: 'criar', titulo: 'Consulta', data: 'hoje', hora: '10:00' });
+    await run('gerenciar_eventos', { acao: 'criar', titulo: 'Consulta', data: 'amanhã', hora: '11:00' });
+    expect(lifeOsStore.listEvents().map((e) => e.hora).sort()).toEqual(['10:00', '11:00']);
+
+    await run('gerenciar_contas', { acao: 'adicionar', nome: 'Luz', valor: 10, vencimento: 'amanhã' });
+    await run('gerenciar_contas', { acao: 'adicionar', nome: 'Luz', valor: 20, vencimento: 'amanhã' });
+    expect(lifeOsStore.listBills().map((b) => b.valor).sort()).toEqual([10, 20]);
+
+    const before = evaStore.listReminders(true).length;
+    await run('criar_lembrete', { texto: 'remédio', quando: 'daqui a 5 minutos' });
+    await run('criar_lembrete', { texto: 'remédio', quando: 'daqui a 9 minutos' });
+    expect(evaStore.listReminders(true)).toHaveLength(before + 2);
+  });
+
+  it('memória: trocar um fato salvo confirma mostrando o antigo e o novo', async () => {
+    const save = (valor: string, chave = 'cafe_preferido') => run('salvar_memoria', { chave, valor });
+    expect((await save('sem açúcar')).data.sucesso).toBe(true);
+    expect((await save(' sem açúcar ')).data.sucesso).toBe(true);
+    expect((await save('chá', 'bebida')).data.sucesso).toBe(true);
+
+    const asked = await save('com leite');
+    expect(asked.status).toBe('confirmation_required');
+    expect(asked.confirmation?.prompt).toMatch(/sem açúcar.*com leite/);
+    expect(evaStore.getFacts().cafe_preferido.value).toBe('sem açúcar');
+
+    await approve(asked);
+    expect(evaStore.getFacts().cafe_preferido.value).toBe('com leite');
   });
 });

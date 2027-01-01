@@ -9,11 +9,18 @@ export const SalvarMemoriaSchema = z.object({
 
 export type SalvarMemoriaParams = z.infer<typeof SalvarMemoriaSchema>;
 
+const findSavedFact = (key: string): string | undefined => evaStore.getFacts()[key.trim()]?.value;
+
 export const salvarMemoriaTool: ToolDefinition<SalvarMemoriaParams, any> = {
   name: 'salvar_memoria',
-  description: 'Salva um fato, preferência ou informação importante sobre o usuário na memória persistente da EVA para lembrar em conversas futuras.',
+  description: 'Salva um fato, preferência ou informação importante sobre o usuário na memória persistente da EVA para lembrar em conversas futuras. Trocar um valor já salvo requer confirmação do usuário.',
   sensitivity: 'low',
-  requiresConfirmation: false,
+  requiresConfirmation: (p) => {
+    const saved = findSavedFact(p.chave);
+    return saved !== undefined && saved !== p.valor.trim();
+  },
+  confirmationPrompt: (p) =>
+    `Eu já tinha guardado ${p.chave.trim().replace(/_/g, ' ')} como "${findSavedFact(p.chave)}". Posso trocar para "${p.valor.trim()}"?`,
   schema: SalvarMemoriaSchema,
   execute: async (params) => {
     const saved = evaStore.setFact(params.chave, params.valor);
