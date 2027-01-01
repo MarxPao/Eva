@@ -39,6 +39,51 @@ describe('ActionsStore, MediaController Pro & Shopping Apps', () => {
     expect(store.listContacts()).toHaveLength(0);
   });
 
+  it('salvar um contato não sobrescreve outro de nome parecido', () => {
+    const mariana = store.upsertContact({ nome: 'Mariana', telefone: '11 90000-0001' });
+    const ana = store.upsertContact({ nome: 'Ana', telefone: '11 90000-0002' });
+    expect(ana.id).not.toBe(mariana.id);
+    expect(store.listContacts().map((c) => c.nome)).toEqual(['Ana', 'Mariana']);
+
+    // Mesmo nome, com ou sem acento e maiúscula, continua sendo atualização.
+    expect(store.upsertContact({ nome: 'ANA', telefone: '11 90000-0003' }).id).toBe(ana.id);
+    expect(store.listContacts()).toHaveLength(2);
+  });
+
+  it('salvar pelo apelido atualiza o telefone e preserva o nome', () => {
+    const saved = store.upsertContact({ nome: 'Beatriz', telefone: '11 90000-0001', apelido: 'Bia' });
+    const updated = store.upsertContact({ nome: 'bia', telefone: '11 90000-0002' });
+    expect(updated.id).toBe(saved.id);
+    expect(updated.nome).toBe('Beatriz');
+  });
+
+  it('recusa contato sem nome em vez de sobrescrever o primeiro da agenda', () => {
+    store.upsertContact({ nome: 'Ana', telefone: '11 90000-0001' });
+    expect(() => store.upsertContact({ nome: '  ', telefone: '11 90000-0002' })).toThrow(/nome/i);
+    expect(store.listContacts()[0].telefone).toContain('900000001');
+  });
+
+  it('remove só o contato pedido', () => {
+    store.upsertContact({ nome: 'Adriana', telefone: '11 90000-0001' });
+    store.upsertContact({ nome: 'Ana', telefone: '11 90000-0002' });
+    store.upsertContact({ nome: 'Carlos Lima', telefone: '11 90000-0003' });
+    store.upsertContact({ nome: 'Carlos Souza', telefone: '11 90000-0004' });
+
+    expect(store.removeContact('')).toBeNull();
+    expect(store.removeContact('carlos')).toBeNull(); // ambíguo: não escolhe por conta própria
+    expect(store.listContacts()).toHaveLength(4);
+    expect(store.removeContact('ana')?.nome).toBe('Ana');
+    expect(store.removeContact('souza')?.nome).toBe('Carlos Souza');
+  });
+
+  it('não escolhe para ligar um contato que só contém o nome pedido no meio', () => {
+    store.upsertContact({ nome: 'Mariana', telefone: '11 90000-0001', categoria: 'Trabalho' });
+    expect(store.findContactBestMatch('ana')).toBeNull();
+    expect(store.findContactBestMatch('trabalho')).toBeNull();
+    expect(store.findContactBestMatch('')).toBeNull();
+    expect(store.findContactBestMatch('mari')?.nome).toBe('Mariana');
+  });
+
   it('toggles SQLite media favorites and logs actions', () => {
     const track = {
       videoId: 'abc12345678',

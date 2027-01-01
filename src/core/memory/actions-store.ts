@@ -238,12 +238,27 @@ export class ActionsStore extends EventEmitter {
     );
   }
 
+  /** Contato cujo nome (ou, na falta dele, apelido) é exatamente o informado, sem contar acentos e maiúsculas. */
+  private findContactExact(name: string): ContactItem | null {
+    const q = normSearch(name);
+    if (!q) return null;
+    const all = this.listContacts();
+    return all.find((c) => normSearch(c.nome) === q) || all.find((c) => normSearch(c.apelido) === q) || null;
+  }
+
+  /** Melhor contato para uma ligação: nome exato, começo de uma palavra do nome ou apelido, ou telefone. */
   public findContactBestMatch(query: string): ContactItem | null {
-    const matches = this.listContacts(query);
-    if (matches.length === 0) return null;
     const q = normSearch(query);
-    const exact = matches.find((c) => normSearch(c.nome) === q || normSearch(c.apelido) === q);
-    return exact || matches[0];
+    if (!q) return null;
+    const startsWord = (text: string) => ` ${normSearch(text)}`.includes(` ${q}`);
+    const qDigits = query.replace(/\D+/g, '');
+    const all = this.listContacts();
+    return (
+      this.findContactExact(query) ||
+      all.find((c) => startsWord(c.nome) || startsWord(c.apelido)) ||
+      (qDigits.length >= 4 ? all.find((c) => c.telefone.includes(qDigits)) : undefined) ||
+      null
+    );
   }
 
   public upsertContact(input: {
@@ -253,17 +268,21 @@ export class ActionsStore extends EventEmitter {
     categoria?: string;
     whatsapp?: boolean;
   }): ContactItem {
+    if (!input.nome.trim()) {
+      throw new Error('Informe o nome do contato.');
+    }
     const phone = normalizeBrazilianPhone(input.telefone);
     if (!phone.digits) {
       throw new Error('Informe um número de telefone válido.');
     }
 
-    const existing = this.findContactBestMatch(input.nome);
+    const existing = this.findContactExact(input.nome);
+    const matchedByNickname = !!existing && normSearch(existing.nome) !== normSearch(input.nome);
     const now = new Date().toISOString();
     const id = existing ? existing.id : `cnt_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     const item: ContactItem = {
       id,
-      nome: input.nome.trim(),
+      nome: matchedByNickname ? existing.nome : input.nome.trim(),
       telefone: phone.digits,
       telefoneFormatado: phone.formatted,
       apelido: (input.apelido || existing?.apelido || '').trim(),
@@ -300,9 +319,13 @@ export class ActionsStore extends EventEmitter {
   }
 
   public removeContact(idOrName: string): ContactItem | null {
-    const all = this.listContacts();
     const q = normSearch(idOrName);
-    const found = all.find((c) => c.id === idOrName || normSearch(c.nome) === q || normSearch(c.apelido) === q || normSearch(c.nome).includes(q));
+    if (!q) return null;
+    const all = this.listContacts();
+    const partial = all.filter((c) => normSearch(c.nome).includes(q));
+    // Parte do nome só vale quando aponta para um único contato.
+    const found =
+      all.find((c) => c.id === idOrName) || this.findContactExact(idOrName) || (partial.length === 1 ? partial[0] : null);
     if (!found) return null;
     this.db.prepare('DELETE FROM contacts WHERE id = ?').run(found.id);
     this.notify('contacts', 'deleted');
