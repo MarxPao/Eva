@@ -477,6 +477,25 @@ function isContainerAudio(buf: Buffer): boolean {
   return false;
 }
 
+const TRANSCRIPTION_FAILURE_COOLDOWN_MS = 60_000;
+let lastTranscriptionFailureNoticeAt = 0;
+
+/**
+ * Avisa que a fala não pôde ser transcrita. Na escuta contínua não dá para saber se o áudio era
+ * para a EVA: o aviso sai no máximo uma vez por minuto, e nunca sobre a própria fala dela,
+ * para que o microfone não a faça responder a si mesma sem parar.
+ */
+function reportTranscriptionFailure(continuousListening: boolean): void {
+  const notice = 'Desculpe, não consegui entender sua fala por uma falha no serviço. Tente de novo daqui a pouco.';
+  broadcastToClients(JSON.stringify({ type: 'voice_status', state: 'idle', message: 'Falha ao transcrever a fala' }));
+  const now = Date.now();
+  if (continuousListening) {
+    if (now < lastSpeakerActiveTime || now - lastTranscriptionFailureNoticeAt < TRANSCRIPTION_FAILURE_COOLDOWN_MS) return;
+  }
+  lastTranscriptionFailureNoticeAt = now;
+  void speakQuickFeedback(notice);
+}
+
 async function processVoiceAudioBuffer(
   audioBuffer: Buffer,
   trace: PipelineTrace,
@@ -496,10 +515,16 @@ async function processVoiceAudioBuffer(
     (voicePipeline['ttsOrchestrator'].getPrimary() as any)?.refreshIfIdle?.();
   } catch {}
   const whisperPrompt = buildWhisperPrompt();
-  const sttResult = await voicePipeline['sttOrchestrator'].execute(
-    (stt) => stt.transcribe(audioBuffer, { language: 'pt', prompt: whisperPrompt }),
-    'Pipeline_Voice_STT'
-  );
+  let sttResult;
+  try {
+    sttResult = await voicePipeline['sttOrchestrator'].execute(
+      (stt) => stt.transcribe(audioBuffer, { language: 'pt', prompt: whisperPrompt }),
+      'Pipeline_Voice_STT'
+    );
+  } catch (err) {
+    reportTranscriptionFailure(!!opts.wakeWordRequired);
+    throw err;
+  }
   const sttMs = Date.now() - tStt0;
   trace.mark('t2');
 
@@ -862,7 +887,7 @@ async function executeConfirmedVoiceTurn(
     return { userInputText, reply: '', ignored: true, aborted: true };
   }
 
-  if (result.agentResult.textResponse) {
+  if (result.agentResult.textResponse && !result.agentResult.failed) {
     evaStore.appendTurn(userInputText, result.agentResult.textResponse);
   }
 
@@ -2261,7 +2286,7 @@ const server = createProtectedServer(async (req, res, urlObj, requestBody) => {
         });
       }
 
-      if (message && pipelineResult.agentResult.textResponse) {
+      if (message && pipelineResult.agentResult.textResponse && !pipelineResult.agentResult.failed) {
         evaStore.appendTurn(message, pipelineResult.agentResult.textResponse);
       }
 

@@ -103,6 +103,18 @@ function selectToolsForPrompt(
   return allTools.filter((t) => selectedNames.has(t.function.name));
 }
 
+function buildFailureNotice(error: unknown, toolExecutions: ToolExecutionResult[]): string {
+  const last = toolExecutions.at(-1);
+  const lastSucceeded = last?.status === 'success' && (last.data as any)?.sucesso !== false;
+  if (lastSucceeded) {
+    return 'A ação foi executada, mas não consegui terminar a resposta. Confira o resultado antes de pedir de novo.';
+  }
+  if (/\b429\b|rate[_ ]?limit|quota|too many requests/i.test(String((error as any)?.message || error))) {
+    return 'Não consegui responder porque atingi o limite de uso do serviço. Tente de novo daqui a pouco.';
+  }
+  return 'Desculpe, não consegui responder agora. Pode tentar de novo?';
+}
+
 export class AgentEngine {
   private readonly llmOrchestrator: FallbackOrchestrator<LLMProvider>;
   private readonly registry: ToolRegistry;
@@ -242,6 +254,24 @@ DIRETRIZES DE REFATORAÇÃO:
       };
     }
 
+    // Índice único em todo o turno: cada frase falada ocupa a sua posição, mesmo que o modelo
+    // seja chamado de novo após uma ferramenta ou que outro provedor assuma no meio.
+    let spokenSentences = 0;
+    const speak = (sentence: string) => options.onSentence?.(sentence, spokenSentences++);
+    // Sem nenhuma frase ainda, quem chama sintetiza textResponse inteiro.
+    const speakWhole = (text: string) => {
+      if (spokenSentences > 0 && !options.abortSignal?.aborted) speak(text);
+    };
+
+    let failed = false;
+    const reportFailure = (error: unknown) => {
+      failed = true;
+      textResponse = buildFailureNotice(error, toolExecutions);
+      messages.push({ role: 'assistant', content: textResponse });
+      notify({ type: 'error', message: textResponse });
+      speakWhole(textResponse);
+    };
+
     let turns = 0;
     while (turns < maxTurns) {
       if (options.abortSignal?.aborted) break;
@@ -252,23 +282,26 @@ DIRETRIZES DE REFATORAÇÃO:
       const tools = selectToolsForPrompt(userInput, allTools);
 
       // Execução com orquestrador de contingência (Groq primário ➔ Gemini fallback)
+      let attemptStart = spokenSentences;
       const sentenceAccumulator = options.onSentence
         ? new SentenceAccumulator({
             minSentenceChars: 12,
             onFirstToken: () => {
               if (options.onToken) options.onToken('');
             },
-            onSentence: (sentence, index) => {
+            onSentence: (sentence) => {
               if (options.abortSignal?.aborted) return;
-              options.onSentence!(sentence, index);
+              speak(sentence);
             },
           })
         : null;
 
-      const orchestratorResult = await this.llmOrchestrator.execute(
-        (provider) => {
+      let orchestratorResult;
+      try {
+        orchestratorResult = await this.llmOrchestrator.execute(async (provider) => {
           sentenceAccumulator?.reset();
-          return provider.generate(messages, {
+          attemptStart = spokenSentences;
+          const completion = await provider.generate(messages, {
             tools: tools.length > 0 ? tools : undefined,
             temperature: options.temperature ?? 0.6,
             signal: options.abortSignal,
@@ -278,9 +311,14 @@ DIRETRIZES DE REFATORAÇÃO:
               sentenceAccumulator?.push(token);
             },
           });
-        },
-        'AgentLoop_Inference'
-      );
+          const isEmpty = !completion.toolCalls?.length && !cleanVoiceResponse(completion.content || '').trim();
+          if (isEmpty && !options.abortSignal?.aborted) throw new Error(`[${provider.name}] Resposta vazia`);
+          return completion;
+        }, 'AgentLoop_Inference');
+      } catch (err) {
+        if (!options.abortSignal?.aborted) reportFailure(err);
+        break;
+      }
 
       lastProviderUsed = orchestratorResult.providerUsed;
       if (orchestratorResult.fallbackTriggered) {
@@ -294,8 +332,9 @@ DIRETRIZES DE REFATORAÇÃO:
       // Se o LLM não solicitou ferramentas, chegamos à resposta final falada
       if (!llmResult.toolCalls || llmResult.toolCalls.length === 0) {
         sentenceAccumulator?.end();
-        const rawContent = llmResult.content || 'Não consegui processar sua solicitação no momento.';
-        textResponse = cleanVoiceResponse(rawContent);
+        textResponse = cleanVoiceResponse(llmResult.content || '');
+        // Provedor que responde sem streaming não emite frases
+        if (spokenSentences === attemptStart && textResponse) speakWhole(textResponse);
         messages.push({ role: 'assistant', content: textResponse });
         notify({ type: 'completed', message: textResponse });
         break;
@@ -332,6 +371,7 @@ DIRETRIZES DE REFATORAÇÃO:
           pendingConfirmation = execResult.confirmation;
           textResponse = execResult.confirmation.prompt;
           confirmationSuspended = true;
+          speakWhole(textResponse);
 
           // Adiciona apenas a resposta de confirmação sem deixar tool_calls órfãos
           messages.push({
@@ -380,6 +420,10 @@ DIRETRIZES DE REFATORAÇÃO:
       }
     }
 
+    if (!textResponse && !failed && !options.abortSignal?.aborted) {
+      reportFailure(new Error('Limite de voltas do agente atingido sem resposta'));
+    }
+
     const totalMs = Date.now() - startTime;
 
     // Cálculo e telemetria de custos (Dia 1)
@@ -406,6 +450,7 @@ DIRETRIZES DE REFATORAÇÃO:
 
     return {
       textResponse,
+      ...(failed ? { failed } : {}),
       requiresConfirmation,
       pendingConfirmation,
       toolExecutions,

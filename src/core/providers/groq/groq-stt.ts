@@ -1,9 +1,11 @@
 import { STTProvider, STTOptions, STTResult } from '../types';
+import { guardRequest, STT_TIMEOUT_MS } from '../request-guard';
 
 export interface GroqSTTOptions {
   apiKey: string;
   model?: string;
   baseUrl?: string;
+  timeoutMs?: number;
 }
 
 function detectAudioFormat(buf: Buffer): { mime: string; filename: string } {
@@ -130,17 +132,30 @@ export class GroqSTTProvider implements STTProvider {
   public readonly model: string;
   private readonly apiKey: string;
   private readonly baseUrl: string;
+  private readonly timeoutMs: number;
 
   constructor(options: GroqSTTOptions) {
     if (!options.apiKey) {
       throw new Error('GroqSTTProvider requer uma apiKey válida.');
     }
     this.apiKey = options.apiKey;
+    this.timeoutMs = options.timeoutMs ?? STT_TIMEOUT_MS;
     this.model = options.model || process.env.GROQ_STT_MODEL || 'whisper-large-v3';
     this.baseUrl = (options.baseUrl || 'https://api.groq.com/openai/v1').replace(/\/+$/, '');
   }
 
   public async transcribe(audioBuffer: Buffer, options: STTOptions = {}): Promise<STTResult> {
+    return guardRequest(
+      { provider: 'GroqSTTProvider', apiKey: this.apiKey, timeoutMs: this.timeoutMs },
+      (signal) => this.requestTranscription(audioBuffer, options, signal)
+    );
+  }
+
+  private async requestTranscription(
+    audioBuffer: Buffer,
+    options: STTOptions,
+    signal: AbortSignal
+  ): Promise<STTResult> {
     const startTime = Date.now();
     const { mime, filename } = detectAudioFormat(audioBuffer);
 
@@ -172,6 +187,7 @@ export class GroqSTTProvider implements STTProvider {
         Authorization: `Bearer ${this.apiKey}`,
       },
       body: formData,
+      signal,
     });
 
     if (!response.ok) {

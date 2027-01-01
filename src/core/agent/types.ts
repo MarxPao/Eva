@@ -42,6 +42,8 @@ export interface AgentRunOptions {
 
 export interface AgentRunResult {
   textResponse: string;
+  /** O modelo não respondeu e textResponse é o aviso de falha. */
+  failed?: boolean;
   requiresConfirmation: boolean;
   pendingConfirmation?: ConfirmationRequest;
   toolExecutions: ToolExecutionResult[];

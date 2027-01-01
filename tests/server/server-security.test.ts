@@ -51,7 +51,7 @@ beforeAll(async () => {
       probe.close(() => resolve(p));
     });
   });
-  child = spawn(process.execPath, ['--import', 'tsx', 'src/server.ts'], {
+  child = spawn(process.execPath, ['--require', path.join(ROOT, 'tests/helpers/offline-providers.cjs'), '--import', 'tsx', 'src/server.ts'], {
     cwd: ROOT,
     env: { ...process.env, PORT: String(port), EVA_STORE_PATH: ':memory:', ESP32_IP: '127.0.0.1', GROQ_API_KEYS: 'chave-de-teste', GEMINI_API_KEYS: '', DEEPGRAM_API_KEYS: '' },
     stdio: 'ignore',

@@ -5,11 +5,13 @@ import {
   LLMCompletionResult,
   ParsedToolCall,
 } from '../types';
+import { guardRequest, LLM_TIMEOUT_MS } from '../request-guard';
 
 export interface GeminiLLMOptions {
   apiKey: string;
   model?: string;
   baseUrl?: string;
+  timeoutMs?: number;
 }
 
 function sanitizeSchemaForGemini(schema: unknown): unknown {
@@ -32,12 +34,14 @@ export class GeminiLLMProvider implements LLMProvider {
   public readonly model: string;
   private readonly apiKey: string;
   private readonly baseUrl: string;
+  private readonly timeoutMs: number;
 
   constructor(options: GeminiLLMOptions) {
     if (!options.apiKey) {
       throw new Error('GeminiLLMProvider requer uma chave API válida (apiKey).');
     }
     this.apiKey = options.apiKey;
+    this.timeoutMs = options.timeoutMs ?? LLM_TIMEOUT_MS;
     this.model = options.model || 'gemini-3.5-flash';
     this.baseUrl = options.baseUrl || 'https://generativelanguage.googleapis.com/v1beta';
   }
@@ -45,6 +49,17 @@ export class GeminiLLMProvider implements LLMProvider {
   public async generate(
     messages: ChatMessage[],
     options: LLMCompletionOptions = {}
+  ): Promise<LLMCompletionResult> {
+    return guardRequest(
+      { provider: 'GeminiLLMProvider', apiKey: this.apiKey, timeoutMs: this.timeoutMs, signal: options.signal },
+      (signal) => this.requestCompletion(messages, options, signal)
+    );
+  }
+
+  private async requestCompletion(
+    messages: ChatMessage[],
+    options: LLMCompletionOptions,
+    signal: AbortSignal
   ): Promise<LLMCompletionResult> {
     const startTime = Date.now();
 
@@ -128,13 +143,15 @@ export class GeminiLLMProvider implements LLMProvider {
       payload.tools = [{ functionDeclarations }];
     }
 
-    const url = `${this.baseUrl}/models/${this.model}:generateContent?key=${this.apiKey}`;
+    const url = `${this.baseUrl}/models/${this.model}:generateContent`;
     const response = await fetch(url, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
+        'x-goog-api-key': this.apiKey,
       },
       body: JSON.stringify(payload),
+      signal,
     });
 
     if (!response.ok) {

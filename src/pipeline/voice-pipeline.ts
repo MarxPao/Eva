@@ -1,7 +1,7 @@
 import { AgentEngine } from '../core/agent/agent-engine';
 import { AgentRunResult, InterruptedContext } from '../core/agent/types';
 import { FallbackOrchestrator } from '../core/providers/fallback-orchestrator';
-import { STTProvider, TTSProvider, ChatMessage } from '../core/providers/types';
+import { STTProvider, TTSProvider, TTSResult, ChatMessage } from '../core/providers/types';
 import { CostTracker } from '../core/instrumentation/cost-tracker';
 import { ConfirmationRequest } from '../core/tools/types';
 import { InteractionTelemetry } from '../domain/types';
@@ -50,6 +50,16 @@ export class VoicePipeline {
     this.costTracker = config.costTracker ?? new CostTracker();
   }
 
+  /** Sem voz, a resposta ainda chega em texto: a ação do turno pode já ter sido executada. */
+  private async synthesizeReply(text: string): Promise<TTSResult | undefined> {
+    try {
+      return (await this.ttsOrchestrator.execute((tts) => tts.synthesize(text), 'TTS_Synthesis')).result;
+    } catch (err) {
+      console.error('[TTS Pipeline Error] Resposta entregue sem áudio:', err);
+      return undefined;
+    }
+  }
+
   /**
    * Processa uma entrada de áudio bruto capturada pelo microfone I2S do hardware ESP32.
    * Executa: STT (Whisper) ➔ Agent Loop (com Tool Use) ➔ TTS (Voz) ➔ Telemetria consolidada.
@@ -86,13 +96,10 @@ export class VoicePipeline {
 
     if (shouldSynthesize && agentResult.textResponse) {
       const ttsStartTime = Date.now();
-      const ttsResult = await this.ttsOrchestrator.execute(
-        (tts) => tts.synthesize(agentResult.textResponse),
-        'TTS_Synthesis'
-      );
+      const ttsResult = await this.synthesizeReply(agentResult.textResponse);
       ttsLatencyMs = Date.now() - ttsStartTime;
-      responseAudioBuffer = ttsResult.result.audioBuffer;
-      ttsChars = ttsResult.result.characterCount;
+      responseAudioBuffer = ttsResult?.audioBuffer;
+      ttsChars = ttsResult?.characterCount ?? 0;
     }
 
     const totalLatencyMs = Date.now() - totalStartTime;
@@ -277,13 +284,10 @@ export class VoicePipeline {
       // Fallback em bloco caso nenhuma frase tenha sido emitida via streaming
       if (options.trace) options.trace.mark('t4');
       const startTtsBlock = Date.now();
-      const ttsResult = await this.ttsOrchestrator.execute(
-        (tts) => tts.synthesize(agentResult.textResponse),
-        'TTS_Synthesis'
-      );
+      const ttsResult = await this.synthesizeReply(agentResult.textResponse);
       ttsLatencyMs = Date.now() - startTtsBlock;
-      responseAudioBuffer = ttsResult.result.audioBuffer;
-      totalTtsChars = ttsResult.result.characterCount;
+      responseAudioBuffer = ttsResult?.audioBuffer;
+      totalTtsChars = ttsResult?.characterCount ?? 0;
       if (options.trace) options.trace.mark('t5');
       if (options.onSentenceAudio && responseAudioBuffer && !options.abortSignal?.aborted) {
         options.onSentenceAudio(responseAudioBuffer, 0);
@@ -353,13 +357,10 @@ export class VoicePipeline {
 
     if (shouldSynthesize && agentResult.textResponse) {
       const ttsStartTime = Date.now();
-      const ttsResult = await this.ttsOrchestrator.execute(
-        (tts) => tts.synthesize(agentResult.textResponse),
-        'TTS_Synthesis'
-      );
+      const ttsResult = await this.synthesizeReply(agentResult.textResponse);
       ttsLatencyMs = Date.now() - ttsStartTime;
-      responseAudioBuffer = ttsResult.result.audioBuffer;
-      ttsChars = ttsResult.result.characterCount;
+      responseAudioBuffer = ttsResult?.audioBuffer;
+      ttsChars = ttsResult?.characterCount ?? 0;
     }
 
     const totalLatencyMs = Date.now() - totalStartTime;

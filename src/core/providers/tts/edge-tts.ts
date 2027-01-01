@@ -83,6 +83,9 @@ export class EdgeTTSProvider implements TTSProvider {
       });
 
       const audioBuffer = Buffer.concat(chunks);
+      if (audioBuffer.length === 0) {
+        throw new Error('[EdgeTTSProvider] Síntese concluída sem áudio');
+      }
       const latencyMs = Date.now() - startTime;
 
       return {

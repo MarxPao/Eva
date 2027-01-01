@@ -1,9 +1,11 @@
 import { STTProvider, STTOptions, STTResult } from '../types';
+import { guardRequest, STT_TIMEOUT_MS } from '../request-guard';
 
 export interface DeepgramSTTOptions {
   apiKey: string;
   model?: string;
   baseUrl?: string;
+  timeoutMs?: number;
   wsBaseUrl?: string;
 }
 
@@ -18,6 +20,7 @@ export class DeepgramSTTProvider implements STTProvider {
   public readonly model: string;
   private readonly apiKey: string;
   private readonly baseUrl: string;
+  private readonly timeoutMs: number;
   private readonly wsBaseUrl: string;
 
   constructor(options: DeepgramSTTOptions) {
@@ -25,6 +28,7 @@ export class DeepgramSTTProvider implements STTProvider {
       throw new Error('DeepgramSTTProvider requer uma apiKey válida.');
     }
     this.apiKey = options.apiKey;
+    this.timeoutMs = options.timeoutMs ?? STT_TIMEOUT_MS;
     this.model = options.model || 'nova-2';
     this.baseUrl = (options.baseUrl || 'https://api.deepgram.com/v1').replace(/\/+$/, '');
     this.wsBaseUrl = (options.wsBaseUrl || 'wss://api.deepgram.com/v1').replace(/\/+$/, '');
@@ -34,6 +38,17 @@ export class DeepgramSTTProvider implements STTProvider {
    * Transcrição batch de buffer de áudio via API REST do Deepgram.
    */
   public async transcribe(audioBuffer: Buffer, options: STTOptions = {}): Promise<STTResult> {
+    return guardRequest(
+      { provider: 'DeepgramSTTProvider', apiKey: this.apiKey, timeoutMs: this.timeoutMs },
+      (signal) => this.requestTranscription(audioBuffer, options, signal)
+    );
+  }
+
+  private async requestTranscription(
+    audioBuffer: Buffer,
+    options: STTOptions,
+    signal: AbortSignal
+  ): Promise<STTResult> {
     const startTime = Date.now();
     const language = options.language || 'pt';
     const url = `${this.baseUrl}/listen?model=${encodeURIComponent(this.model)}&language=${encodeURIComponent(language)}&smart_format=true`;
@@ -45,6 +60,7 @@ export class DeepgramSTTProvider implements STTProvider {
         'Content-Type': 'audio/wav',
       },
       body: audioBuffer as any,
+      signal,
     });
 
     if (!response.ok) {

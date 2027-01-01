@@ -5,11 +5,13 @@ import {
   LLMCompletionResult,
   ParsedToolCall,
 } from '../types';
+import { abortableDelay, guardRequest, LLM_TIMEOUT_MS } from '../request-guard';
 
 export interface GroqLLMOptions {
   apiKey: string;
   model?: string;
   baseUrl?: string;
+  timeoutMs?: number;
   defaultMaxTokens?: number;
 }
 
@@ -18,6 +20,7 @@ export class GroqLLMProvider implements LLMProvider {
   public readonly model: string;
   private readonly apiKey: string;
   private readonly baseUrl: string;
+  private readonly timeoutMs: number;
   private readonly defaultMaxTokens: number;
 
   constructor(options: GroqLLMOptions) {
@@ -25,6 +28,7 @@ export class GroqLLMProvider implements LLMProvider {
       throw new Error('GroqLLMProvider requer uma chave API válida (apiKey).');
     }
     this.apiKey = options.apiKey;
+    this.timeoutMs = options.timeoutMs ?? LLM_TIMEOUT_MS;
     this.model = options.model || 'openai/gpt-oss-120b';
     this.baseUrl = (options.baseUrl || 'https://api.groq.com/openai/v1').replace(/\/+$/, '');
     this.defaultMaxTokens = options.defaultMaxTokens ?? 350;
@@ -33,6 +37,17 @@ export class GroqLLMProvider implements LLMProvider {
   public async generate(
     messages: ChatMessage[],
     options: LLMCompletionOptions = {}
+  ): Promise<LLMCompletionResult> {
+    return guardRequest(
+      { provider: 'GroqLLMProvider', apiKey: this.apiKey, timeoutMs: this.timeoutMs, signal: options.signal },
+      (signal) => this.requestCompletion(messages, options, signal)
+    );
+  }
+
+  private async requestCompletion(
+    messages: ChatMessage[],
+    options: LLMCompletionOptions,
+    signal: AbortSignal
   ): Promise<LLMCompletionResult> {
     const startTime = Date.now();
 
@@ -75,7 +90,7 @@ export class GroqLLMProvider implements LLMProvider {
         'Content-Type': 'application/json',
       },
       body: JSON.stringify(payload),
-      signal: options.signal,
+      signal,
     });
 
     if (response.status === 429 || response.status === 503) {
@@ -91,7 +106,7 @@ export class GroqLLMProvider implements LLMProvider {
       } catch {}
       waitMs = Math.min(Math.max(waitMs, 500), 4000);
       console.warn(`[GroqLLMProvider] Rate limit (${response.status}) detectado. Aguardando ${waitMs}ms antes de retentar...`);
-      await new Promise((r) => setTimeout(r, waitMs));
+      await abortableDelay(waitMs, signal);
 
       const fallbackModel = (activeModel === 'qwen/qwen3.8-27b') ? 'openai/gpt-oss-20b' : 'qwen/qwen3.8-27b';
       const candidateModels = [activeModel, fallbackModel];
@@ -105,7 +120,7 @@ export class GroqLLMProvider implements LLMProvider {
               'Content-Type': 'application/json',
             },
             body: JSON.stringify(payload),
-            signal: options.signal,
+            signal,
           });
           if (retryRes && retryRes.ok) {
             response = retryRes;
@@ -114,7 +129,9 @@ export class GroqLLMProvider implements LLMProvider {
           } else if (retryRes) {
             response = retryRes;
           }
-        } catch {}
+        } catch (err) {
+          if (signal.aborted) throw err;
+        }
       }
     }
 

@@ -7,6 +7,8 @@ export interface FallbackResult<T> {
 
 export interface FallbackOrchestratorOptions {
   cooldownMs?: number;
+  /** Passado este tempo, não tenta mais nenhum provedor. */
+  totalTimeoutMs?: number;
 }
 
 const RATE_LIMIT_OR_AUTH_REGEX = /\b(429|401|403|rate[_ ]?limit|quota|too many requests|unauthorized|invalid api key)\b/i;
@@ -15,6 +17,7 @@ export class FallbackOrchestrator<TProvider extends { name: string }> {
   private readonly providers: TProvider[];
   private readonly cooldownUntil = new Map<number, number>();
   private readonly cooldownMs: number;
+  private readonly totalTimeoutMs: number;
 
   constructor(
     primary: TProvider | TProvider[],
@@ -28,6 +31,7 @@ export class FallbackOrchestrator<TProvider extends { name: string }> {
     }
     this.providers = list;
     this.cooldownMs = options.cooldownMs ?? 60_000;
+    this.totalTimeoutMs = options.totalTimeoutMs ?? 20_000;
   }
 
   private shouldCooldown(err: any): boolean {
@@ -63,6 +67,7 @@ export class FallbackOrchestrator<TProvider extends { name: string }> {
     let lastError: any;
 
     for (let attempt = 0; attempt < order.length; attempt++) {
+      if (attempt > 0 && Date.now() - now >= this.totalTimeoutMs) break;
       const idx = order[attempt];
       const provider = this.providers[idx];
 
