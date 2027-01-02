@@ -467,6 +467,11 @@ interface AudioStreamSession {
 let activeStreamSession: AudioStreamSession | null = null;
 
 const BOARD_DROP_NOTICE_WAIT_MS = 8_000;
+/** A placa manda o nível do microfone várias vezes por segundo: este silêncio é conexão morta. */
+const BOARD_SILENCE_TIMEOUT_MS = Number(process.env.ESP32_SILENCE_TIMEOUT_MS) || 15_000;
+/** O firmware corta a gravação em 60 s. */
+const BOARD_MAX_SPEECH_MS = Number(process.env.ESP32_MAX_SPEECH_MS) || 75_000;
+let lastBoardActivityAt = Date.now();
 let boardDropNotice: ReturnType<typeof setTimeout> | null = null;
 
 /** Descarta a fala que a placa não terminou de enviar e pede para repetir assim que houver onde falar. */
@@ -477,14 +482,14 @@ function discardCutSpeech(): void {
   broadcastToClients(JSON.stringify({ type: 'voice_status', state: 'idle', message: 'A fala chegou cortada' }));
   if (boardDropNotice) clearTimeout(boardDropNotice);
   // A placa costuma voltar em poucos segundos; sem ela, o aviso sai só pela página.
-  boardDropNotice = setTimeout(speakBoardDropNotice, BOARD_DROP_NOTICE_WAIT_MS);
+  boardDropNotice = setTimeout(speakBoardDropNotice, isEspWsConnected ? 0 : BOARD_DROP_NOTICE_WAIT_MS);
 }
 
 function speakBoardDropNotice(): void {
   if (!boardDropNotice) return;
   clearTimeout(boardDropNotice);
   boardDropNotice = null;
-  void speakQuickFeedback('A conexão com a placa caiu no meio da sua fala. Pode repetir?');
+  void speakQuickFeedback('Sua fala chegou cortada. Pode repetir?');
 }
 
 function isContainerAudio(buf: Buffer): boolean {
@@ -1015,6 +1020,23 @@ async function executeConfirmedVoiceTurn(
   };
 }
 
+function markBoardDisconnected(): void {
+  isEspWsConnected = false;
+  broadcastToClients(JSON.stringify({ type: 'hw_status', connected: false, ip: ESP32_IP }));
+  discardCutSpeech();
+}
+
+/** Sem energia ou Wi-Fi a placa não fecha a conexão: só o silêncio dela denuncia a queda. */
+function checkBoardHealth(): void {
+  if (activeStreamSession && performance.now() - activeStreamSession.t_stream_start > BOARD_MAX_SPEECH_MS) {
+    discardCutSpeech();
+  }
+  if (!espWsClient || espReconnectTimer || Date.now() - lastBoardActivityAt < BOARD_SILENCE_TIMEOUT_MS) return;
+  console.warn('[ESP32 Bridge] Placa em silêncio. Reconectando...');
+  if (isEspWsConnected) markBoardDisconnected();
+  startEsp32Bridge();
+}
+
 function scheduleEsp32Reconnect(delayMs = 3000) {
   if (espReconnectTimer) {
     clearTimeout(espReconnectTimer);
@@ -1043,6 +1065,7 @@ function startEsp32Bridge() {
     } catch {}
   }
 
+  lastBoardActivityAt = Date.now();
   const wsUrl = `ws://${ESP32_IP}/ws`;
   try {
     const ws = new WebSocket(wsUrl);
@@ -1052,6 +1075,7 @@ function startEsp32Bridge() {
     ws.onopen = () => {
       if (espWsClient !== ws) return;
       isEspWsConnected = true;
+      lastBoardActivityAt = Date.now();
       resetEsp32SpeakerFlowControl();
       console.log(`[ESP32 Bridge] Conectado ao hardware em ${wsUrl}`);
       try { ws.send(JSON.stringify({ cmd: 'dsp', ...audioTuning })); } catch {}
@@ -1060,6 +1084,7 @@ function startEsp32Bridge() {
     };
 
     ws.onmessage = async (event: any) => {
+      lastBoardActivityAt = Date.now();
       let isBinary = false;
       let rawBuffer: Buffer | null = null;
 
@@ -1160,6 +1185,7 @@ function startEsp32Bridge() {
 
             if (session.totalBytes < 1600) {
               console.log('[WS Streaming T1] Descartado: áudio muito curto.');
+              broadcastToClients(JSON.stringify({ type: 'voice_status', state: 'idle', message: 'Pronto para ouvir' }));
               return;
             }
 
@@ -1182,9 +1208,7 @@ function startEsp32Bridge() {
 
     ws.onclose = () => {
       if (espWsClient !== ws) return;
-      isEspWsConnected = false;
-      broadcastToClients(JSON.stringify({ type: 'hw_status', connected: false, ip: ESP32_IP }));
-      discardCutSpeech();
+      markBoardDisconnected();
       scheduleEsp32Reconnect(3000);
     };
 
@@ -1200,6 +1224,7 @@ function startEsp32Bridge() {
 
 // Inicia a ponte do ESP32 automaticamente
 startEsp32Bridge();
+setInterval(checkBoardHealth, Math.min(5_000, BOARD_SILENCE_TIMEOUT_MS / 3));
 
 const server = createProtectedServer(async (req, res, urlObj, requestBody) => {
   const pathname = urlObj.pathname;

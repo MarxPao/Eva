@@ -37,6 +37,9 @@ export class FakeBoard {
   /** Bytes de áudio que a EVA mandou tocar na placa. */
   public playedBytes = 0;
   public commands: any[] = [];
+  /** Placa travada: a conexão continua aberta, mas nada mais chega dela. */
+  public frozen = false;
+  private telemetry?: NodeJS.Timeout;
 
   async start(port = 0): Promise<void> {
     this.server.on('upgrade', (req, socket) => {
@@ -55,6 +58,8 @@ export class FakeBoard {
     });
     await new Promise<void>((r) => this.server.listen(port, '127.0.0.1', r));
     this.port = (this.server.address() as net.AddressInfo).port;
+    // O firmware manda o nível do microfone várias vezes por segundo.
+    this.telemetry = setInterval(() => this.json({ level: 0, rms: 0 }), 200);
   }
 
   private read(data: Buffer): void {
@@ -78,6 +83,7 @@ export class FakeBoard {
   }
 
   json(message: object): void {
+    if (this.frozen) return;
     this.socket?.write(frame(1, Buffer.from(JSON.stringify(message))));
   }
 
@@ -96,6 +102,7 @@ export class FakeBoard {
   }
 
   stop(): void {
+    clearInterval(this.telemetry);
     this.drop();
     this.server.close();
   }
