@@ -62,4 +62,17 @@ describe('Conexão com a placa (servidor real, placa simulada)', () => {
     await waitFor(() => eva.status() === 'idle', 'a página ser liberada');
     expect(eva.spoken()).toEqual([]);
   });
+
+  it('serviço de voz fora do ar: a placa apita e a página fala com a voz do navegador', async () => {
+    eva.setMode({ tts: 'down' });
+    board.playedBytes = 0;
+    board.speak(8_000);
+    await waitFor(() => eva.events.some((e) => e.type === 'voice_interaction'), 'a resposta em texto');
+    await waitFor(() => board.playedBytes > 0, 'o apito na placa');
+
+    await eva.reset({ tts: 'down', sttText: '' });
+    await eva.voice({ 'X-Voice-Trigger': 'button' });
+    await waitFor(() => eva.events.some((e) => e.type === 'speak_text'), 'o aviso para a voz do navegador');
+    expect(eva.events.find((e) => e.type === 'speak_text').text).toMatch(/não ouvi/i);
+  });
 });

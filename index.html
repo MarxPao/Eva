@@ -7039,6 +7039,11 @@
               return;
             }
 
+            if (d.type === 'speak_text' && d.text) {
+              speakWithBrowserSynthesis(d.text);
+              return;
+            }
+
             if (d.type === 'interrupt') {
               interruptPlayback();
               appendChatMessage('system', `Interrompido${d.newPrompt ? `: "${d.newPrompt}"` : ''}`);

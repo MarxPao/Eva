@@ -283,7 +283,22 @@ async function speakQuickFeedback(text: string): Promise<void> {
     enqueueMp3ForEsp32(mp3);
   } catch (err) {
     console.error('[QuickFeedback TTS Error]', err);
+    broadcastToClients(JSON.stringify({ type: 'speak_text', text }));
+    beepOnBoard();
   }
+}
+
+/** Sem o serviço de voz a placa não fala: dois toques curtos mostram que a Eva ouviu e algo falhou. */
+function beepOnBoard(times = 2): void {
+  if (!espWsClient || !isEspWsConnected) return;
+  const tone = generateTestTonePcm(660, 180, 24000, 0.6);
+  const pause = Buffer.alloc(24000 * 2 * 0.12);
+  const pcm = Buffer.concat(Array.from({ length: times }, () => [tone, pause]).flat());
+  espSpeakerQueue = espSpeakerQueue
+    .then(async () => {
+      if (espWsClient && isEspWsConnected) await streamPcmToEsp32(espWsClient, pcm, 24000);
+    })
+    .catch((err) => console.error('[ESP32 Speaker] Erro ao tocar o aviso:', err));
 }
 
 function scheduleLongListenCommit(delayMs = LONG_LISTEN_SILENCE_MS): void {
@@ -932,6 +947,9 @@ async function executeConfirmedVoiceTurn(
     evaStore.appendTurn(userInputText, result.agentResult.textResponse);
   }
 
+  // Resposta pronta, mas sem voz: a página mostra o texto e a placa avisa com um toque.
+  if (result.agentResult.textResponse && !result.responseAudioBuffer) beepOnBoard();
+
   // 4. Salva o áudio no cache para que a interface web toque instantaneamente (0ms)
   if (result.responseAudioBuffer && result.agentResult.textResponse) {
     setCachedTts(result.agentResult.textResponse, result.responseAudioBuffer);
@@ -1413,7 +1431,11 @@ const server = createProtectedServer(async (req, res, urlObj, requestBody) => {
         const durationMs = Math.max(200, Math.min(5000, Number(body.durationMs || 1500)));
         const pcm = generateTestTonePcm(freq, durationMs, 24000, 0.85);
         espWsClient.send(JSON.stringify({ cmd: 'speaker', speaking: true, durationMs: durationMs + 500 }));
-        espSpeakerQueue = espSpeakerQueue.then(() => streamPcmToEsp32(espWsClient, pcm, 24000));
+        espSpeakerQueue = espSpeakerQueue
+          .then(async () => {
+            if (espWsClient && isEspWsConnected) await streamPcmToEsp32(espWsClient, pcm, 24000);
+          })
+          .catch((err) => console.error('[ESP32 Speaker] Erro no teste de tom:', err));
         res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
         res.end(JSON.stringify({ success: true, mode: 'tone', freq, durationMs }));
       } else {
