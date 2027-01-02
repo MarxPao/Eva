@@ -122,6 +122,17 @@ describe('Falha do modelo de linguagem', () => {
     expect(broken.agentResult.textResponse).toMatch(/não consegui/i);
   });
 
+  it('modelo que nunca responde: a Eva desiste no prazo, avisa e não fala a resposta atrasada', async () => {
+    let late: LLMCompletionOptions = {};
+    const stuck: Step = (o) => { late = o; return new Promise(() => {}); };
+    const { say, spoken } = setup([[stuck]]);
+    const res = await say('oi', { maxDurationMs: 50 });
+    expect(res.agentResult.failed).toBe(true);
+    expect(spoken.join()).toMatch(/demorei demais/i);
+    late.onToken?.('Resposta atrasada que ninguém espera mais. Fim ');
+    expect(spoken).toHaveLength(1);
+  });
+
   it('interrupção do usuário não é falha: nada é dito', async () => {
     const abort = new AbortController();
     const { say, spoken } = setup([[async () => { abort.abort(); throw new Error('aborted'); }]]);

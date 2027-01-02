@@ -103,11 +103,26 @@ function selectToolsForPrompt(
   return allTools.filter((t) => selectedNames.has(t.function.name));
 }
 
+const MAX_TURN_DURATION_MS = 45_000;
+
+/** Espera a promessa só até o prazo, mesmo que ela ignore o cancelamento e nunca termine. */
+function untilDeadline<T>(promise: Promise<T>, deadline: AbortSignal): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const onDeadline = () => reject(deadline.reason);
+    if (deadline.aborted) onDeadline();
+    deadline.addEventListener('abort', onDeadline, { once: true });
+    promise.then(resolve, reject).finally(() => deadline.removeEventListener('abort', onDeadline));
+  });
+}
+
 function buildFailureNotice(error: unknown, toolExecutions: ToolExecutionResult[]): string {
   const last = toolExecutions.at(-1);
   const lastSucceeded = last?.status === 'success' && (last.data as any)?.sucesso !== false;
   if (lastSucceeded) {
     return 'A ação foi executada, mas não consegui terminar a resposta. Confira o resultado antes de pedir de novo.';
+  }
+  if ((error as any)?.name === 'TimeoutError') {
+    return 'Demorei demais para responder. Pode tentar de novo?';
   }
   if (/\b429\b|rate[_ ]?limit|quota|too many requests/i.test(String((error as any)?.message || error))) {
     return 'Não consegui responder porque atingi o limite de uso do serviço. Tente de novo daqui a pouco.';
@@ -138,7 +153,26 @@ export class AgentEngine {
     history: ChatMessage[] = [],
     options: AgentRunOptions = {}
   ): Promise<AgentRunResult> {
+    const deadline = new AbortController();
+    const timer = setTimeout(
+      () => deadline.abort(new DOMException('Prazo da resposta esgotado', 'TimeoutError')),
+      options.maxDurationMs ?? MAX_TURN_DURATION_MS
+    );
+    try {
+      return await this.runUntil(deadline.signal, userInput, history, options);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private async runUntil(
+    deadline: AbortSignal,
+    userInput: string,
+    history: ChatMessage[],
+    options: AgentRunOptions
+  ): Promise<AgentRunResult> {
     const startTime = Date.now();
+    const signal = options.abortSignal ? AbortSignal.any([options.abortSignal, deadline]) : deadline;
     const interactionId = options.interactionId || `int_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
     const maxTurns = options.maxTurns ?? 5;
 
@@ -290,7 +324,7 @@ DIRETRIZES DE REFATORAÇÃO:
               if (options.onToken) options.onToken('');
             },
             onSentence: (sentence) => {
-              if (options.abortSignal?.aborted) return;
+              if (signal.aborted) return;
               speak(sentence);
             },
           })
@@ -298,15 +332,16 @@ DIRETRIZES DE REFATORAÇÃO:
 
       let orchestratorResult;
       try {
-        orchestratorResult = await this.llmOrchestrator.execute(async (provider) => {
+        orchestratorResult = await untilDeadline(this.llmOrchestrator.execute(async (provider) => {
+          if (signal.aborted) throw signal.reason;
           sentenceAccumulator?.reset();
           attemptStart = spokenSentences;
           const completion = await provider.generate(messages, {
             tools: tools.length > 0 ? tools : undefined,
             temperature: options.temperature ?? 0.6,
-            signal: options.abortSignal,
+            signal,
             onToken: (token) => {
-              if (options.abortSignal?.aborted) return;
+              if (signal.aborted) return;
               if (options.onToken) options.onToken(token);
               sentenceAccumulator?.push(token);
             },
@@ -314,9 +349,9 @@ DIRETRIZES DE REFATORAÇÃO:
           const isEmpty = !completion.toolCalls?.length && !cleanVoiceResponse(completion.content || '').trim();
           if (isEmpty && !options.abortSignal?.aborted) throw new Error(`[${provider.name}] Resposta vazia`);
           return completion;
-        }, 'AgentLoop_Inference');
+        }, 'AgentLoop_Inference'), deadline);
       } catch (err) {
-        if (!options.abortSignal?.aborted) reportFailure(err);
+        if (!options.abortSignal?.aborted) reportFailure(deadline.aborted ? deadline.reason : err);
         break;
       }
 

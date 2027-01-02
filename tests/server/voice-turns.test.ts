@@ -50,3 +50,17 @@ describe('Interrupção de um turno demorado', () => {
     expect(eva.spoken()).toEqual(['MP3:Resposta nova.']);
   }, 15_000);
 });
+
+describe('Resposta lenta', () => {
+  it('avisa que ainda está pensando e depois responde', async () => {
+    eva.setMode({ llmDelayMs: 7_000 });
+    await eva.voice();
+    await sleep(100);
+    expect(eva.spoken()[0]).toMatch(/um momento/i);
+    expect(eva.spoken().at(-1)).toContain('Paris');
+    await eva.reset();
+    await eva.voice();
+    await sleep(100);
+    expect(eva.spoken()).toEqual(['MP3:A capital da França é Paris.']);
+  }, 15_000);
+});

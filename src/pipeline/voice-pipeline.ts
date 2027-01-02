@@ -21,6 +21,8 @@ export interface VoicePipelineOptions {
   synthesizeAudio?: boolean; // Padrão true
   trace?: PipelineTrace;
   abortSignal?: AbortSignal;
+  /** Prazo da resposta inteira, com todas as ferramentas (padrão 45 s). */
+  maxDurationMs?: number;
   interruptedFrom?: InterruptedContext;
   longSpeechContext?: boolean;
   onSentenceAudio?: (audioChunk: Buffer, sentenceIndex: number) => void;

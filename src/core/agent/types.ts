@@ -27,6 +27,8 @@ export interface InterruptedContext {
 
 export interface AgentRunOptions {
   maxTurns?: number;
+  /** Prazo da resposta inteira, com todas as ferramentas (padrão 45 s). */
+  maxDurationMs?: number;
   confirmed?: boolean;
   pendingConfirmation?: ConfirmationRequest;
   interactionId?: string;

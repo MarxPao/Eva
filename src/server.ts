@@ -795,6 +795,8 @@ async function processVoiceAudioBuffer(
   return executeConfirmedVoiceTurn(userInputText, trace, sttMs, tStart);
 }
 
+const SLOW_REPLY_NOTICE_MS = 6_000;
+
 async function executeConfirmedVoiceTurn(
   userInputText: string,
   trace: PipelineTrace,
@@ -843,6 +845,11 @@ async function executeConfirmedVoiceTurn(
   // 3. Processamento do agente e síntese TTS em pipeline direto com memória adaptativa
   //    (6 msgs para comandos rápidos; 14 msgs em Modo Conversa ou falas longas/discursos)
   const isLongSpeech = !!(turnOpts.fromLongListen || effectivePrompt.length >= 220);
+  const stillThinking = setTimeout(() => {
+    if (!hasDispatchedFirstAudio && !currentAbortController.signal.aborted) {
+      void speakQuickFeedback('Só um momento, ainda estou pensando.');
+    }
+  }, SLOW_REPLY_NOTICE_MS);
   const historyWindow = (isLongSpeech || Date.now() < conversationModeUntil) ? 14 : 6;
   let result;
   try {
@@ -912,6 +919,8 @@ async function executeConfirmedVoiceTurn(
       message: 'Pronto para ouvir',
     }));
     throw err;
+  } finally {
+    clearTimeout(stillThinking);
   }
 
   if (currentAbortController.signal.aborted) {
