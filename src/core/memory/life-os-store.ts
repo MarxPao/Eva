@@ -385,7 +385,7 @@ export class LifeOsStore extends EventEmitter {
       triggered.push(alarm);
       const isRecurring = Boolean(alarm.diasSemana && alarm.diasSemana.trim().length > 0);
       if (isRecurring) {
-        const nextIso = computeNextAlarmIso(alarm.horario, alarm.diasSemana, new Date(nowMs + 61_000));
+        const nextIso = computeNextAlarmIso(alarm.horario, alarm.diasSemana, now);
         this.db
           .prepare('UPDATE alarms SET proximo_disparo_iso = ?, ultimo_disparo_iso = ? WHERE id = ?')
           .run(nextIso, now.toISOString(), alarm.id);

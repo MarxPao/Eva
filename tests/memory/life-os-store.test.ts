@@ -164,4 +164,15 @@ describe('LifeOsStore (Agenda, Despertadores, Cronômetros, Tarefas, Compras e C
     expect(paidRes?.nextRecurring?.vencimento).toBe('2027-01-05');
     expect(life.getSnapshot(base).summary.totalPendingBills).toBe(185.5);
   });
+
+  it('despertador diário atrasado toca uma vez e não pula o próximo dia', () => {
+    const day = (d: number, h: number, m: number, sec = 0) => new Date(2026, 11, d, h, m, sec);
+    life.addAlarm({ horario: '07:00', diasSemana: 'todos', now: day(1, 20, 0) });
+    // O computador ficou desligado e só voltou 30 s antes do horário do dia seguinte.
+    expect(life.checkDueAlarms(day(3, 6, 59, 30))).toHaveLength(1);
+    expect(life.checkDueAlarms(day(3, 6, 59, 32))).toHaveLength(0);
+    expect(life.checkDueAlarms(day(3, 7, 0, 1))).toHaveLength(1);
+    expect(life.checkDueAlarms(day(3, 7, 0, 3))).toHaveLength(0);
+    expect(new Date(life.listAlarms()[0].proximoDisparoIso!)).toEqual(day(4, 7, 0));
+  });
 });
