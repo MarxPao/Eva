@@ -166,6 +166,13 @@ function describeContactChanges(p: GerenciarContatosParams): { nome: string; cha
   if (nickname && existing.apelido && nickname !== existing.apelido) {
     changes.push(`o apelido de "${existing.apelido}" para "${nickname}"`);
   }
+  const category = p.categoria?.trim();
+  if (category && category !== existing.categoria) {
+    changes.push(`a categoria de "${existing.categoria}" para "${category}"`);
+  }
+  if (p.whatsapp !== undefined && p.whatsapp !== existing.whatsapp) {
+    changes.push(p.whatsapp ? 'o número para "com WhatsApp"' : 'o número para "sem WhatsApp"');
+  }
   return changes.length > 0 ? { nome: existing.nome, changes } : null;
 }
 
@@ -251,7 +258,7 @@ export const realizarLigacaoTool: ToolDefinition<RealizarLigacaoParams, any> = {
     return 'target' in picked ? { params: { ...params, destinatario: picked.target.nome } } : picked;
   },
   confirmationPrompt: (p) =>
-    `Posso iniciar a ligação para ${p.destinatario}${p.canal && p.canal !== 'auto' ? ` via ${p.canal}` : ''} agora?`,
+    `Posso iniciar a ligação para ${p.destinatario}${p.canal && p.canal !== 'auto' ? ` via ${p.canal}` : ''}${p.canal === 'whatsapp' && p.mensagemWhatsapp ? ` com a mensagem "${p.mensagemWhatsapp}"` : ''} agora?`,
   schema: RealizarLigacaoSchema,
   execute: async (params) => {
     const rawDest = params.destinatario.trim();

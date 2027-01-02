@@ -49,6 +49,8 @@ import { createProtectedServer, escapeHtml } from './server-security';
 import { ChatMessage } from './core/providers/types';
 import { ConfirmationRequest } from './core/tools/types';
 import { PendingConfirmations, readConfirmationAnswer } from './core/tools/pending-confirmations';
+import { ToolExecutor } from './core/tools/tool-executor';
+import { ToolRegistry } from './core/tools/tool-registry';
 import { isWhisperNoise } from './core/agent/whisper-filter';
 import { PipelineTrace } from './core/instrumentation/trace-logger';
 import { addWavHeader } from './pipeline/audio-transport';
@@ -71,7 +73,7 @@ import { lifeOsStore, parseDurationMs } from './core/memory/life-os-store';
 import { actionsStore, normalizeBrazilianPhone } from './core/memory/actions-store';
 import { youtubeOAuth } from './core/media/youtube-oauth';
 import { systemTelemetry } from './core/instrumentation/system-telemetry';
-import { launchSystemUri, resolveShoppingApp, realizarLigacaoTool, acionarCompraAppTool } from './tools/sensitive/ligacoes-compras';
+import { launchSystemUri, resolveShoppingApp, gerenciarContatosTool, realizarLigacaoTool, acionarCompraAppTool } from './tools/sensitive/ligacoes-compras';
 
 // =========================================================================
 // Cache de Síntese de Voz (TTS) em Memória — Elimina Dupla Latência
@@ -340,6 +342,36 @@ function answerPendingConfirmation(text: string): string | null {
   if (answer === 'sim') return 'Por segurança, confirme na tela.';
   takeConfirmation(pending!.id);
   return 'Tudo bem, não vou fazer.';
+}
+
+const pageTools = new ToolRegistry();
+pageTools.register(gerenciarContatosTool);
+pageTools.register(realizarLigacaoTool);
+pageTools.register(acionarCompraAppTool);
+const pageExecutor = new ToolExecutor(pageTools, { defaultTimeoutMs: 12_000 });
+
+/** Ação pedida por um botão da página: passa pela mesma confirmação dos pedidos por voz. */
+async function runPageAction(
+  toolName: string,
+  params: Record<string, unknown>,
+  confirmationId: unknown
+): Promise<{ status: number; data: any }> {
+  const approved = confirmationId ? takeConfirmation(confirmationId, toolName) : null;
+  if (confirmationId && !approved) return { status: 409, data: { error: CONFIRMATION_GONE } };
+
+  const context = { interactionId: `ui_${Date.now()}`, timestamp: new Date() };
+  const target = approved?.parameters ?? params;
+  let result = await pageExecutor.execute<any>(toolName, target, context);
+  // Se o dado mudou desde a pergunta, o "sim" era para outra coisa: pergunta de novo.
+  if (result.confirmation && approved && result.confirmation.prompt === approved.prompt) {
+    result = await pageExecutor.execute<any>(toolName, target, { ...context, confirmed: true });
+  }
+  if (result.confirmation) return { status: 409, data: { confirmation: askConfirmation(result.confirmation) } };
+  if (result.status === 'failure') {
+    const error = result.timedOut ? 'Não sei se deu certo: demorou demais. Confira antes de repetir.' : result.error;
+    return { status: 400, data: { error } };
+  }
+  return { status: 200, data: result.data };
 }
 
 /** Sem o serviço de voz a placa não fala: dois toques curtos mostram que a Eva ouviu e algo falhou. */
@@ -2035,79 +2067,66 @@ const server = createProtectedServer(async (req, res, urlObj, requestBody) => {
     return;
   }
 
-  if (pathname === '/api/actions/contacts' && req.method === 'POST') {
+  const pageAction = `${req.method} ${pathname}`;
+  if (
+    ['POST /api/actions/contacts', 'DELETE /api/actions/contacts', 'POST /api/actions/call', 'POST /api/actions/shop'].includes(pageAction)
+  ) {
+    const reply = (status: number, data: object) => {
+      res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify(data));
+    };
     try {
-      const rawBody = requestBody;
-      const body = JSON.parse(rawBody.toString('utf8') || '{}');
-      const contact = actionsStore.upsertContact({
-        nome: String(body.nome || ''),
-        telefone: String(body.telefone || ''),
-        apelido: body.apelido ? String(body.apelido) : '',
-        categoria: body.categoria ? String(body.categoria) : 'Pessoal',
-        whatsapp: body.whatsapp !== false,
-      });
-      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ success: true, contact, snapshot: actionsStore.getSnapshot() }));
-    } catch (err: any) {
-      res.writeHead(400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: err?.message || 'Erro ao salvar contato' }));
-    }
-    return;
-  }
+      const body = JSON.parse(requestBody.toString('utf8') || '{}');
+      const text = (value: unknown) => (value ? String(value) : undefined);
 
-  if (pathname === '/api/actions/contacts' && req.method === 'DELETE') {
-    try {
-      const rawBody = requestBody;
-      const body = JSON.parse(rawBody.toString('utf8') || '{}');
-      const removed = actionsStore.removeContact(String(body.id || body.nome || ''));
-      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ success: !!removed, removed, snapshot: actionsStore.getSnapshot() }));
-    } catch (err: any) {
-      res.writeHead(400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: err?.message || 'Erro ao remover contato' }));
-    }
-    return;
-  }
+      if (pathname === '/api/actions/contacts') {
+        // Só vai o que a página mandou: completar com padrões trocaria dados já salvos.
+        const { status, data } = await runPageAction(
+          'gerenciar_contatos',
+          req.method === 'DELETE'
+            ? { acao: 'remover', nome: text(body.id || body.nome) }
+            : {
+                acao: 'adicionar',
+                nome: text(body.nome),
+                telefone: text(body.telefone),
+                apelido: text(body.apelido),
+                categoria: text(body.categoria),
+                whatsapp: typeof body.whatsapp === 'boolean' ? body.whatsapp : undefined,
+              },
+          body.confirmationId
+        );
+        if (status !== 200) return reply(status, data);
+        if (!data.sucesso && req.method === 'POST') return reply(400, { error: data.mensagem });
+        return reply(200, {
+          success: data.sucesso,
+          [req.method === 'POST' ? 'contact' : 'removed']: data.contato ?? null,
+          snapshot: actionsStore.getSnapshot(),
+        });
+      }
 
-  if (pathname === '/api/actions/call' && req.method === 'POST') {
-    try {
-      const rawBody = requestBody;
-      const body = JSON.parse(rawBody.toString('utf8') || '{}');
-      const result = await realizarLigacaoTool.execute(
-        {
-          destinatario: String(body.destinatario || ''),
-          canal: body.canal || 'auto',
-          mensagemWhatsapp: body.mensagemWhatsapp ? String(body.mensagemWhatsapp) : undefined,
-        },
-        { interactionId: `ui_call_${Date.now()}`, timestamp: new Date(), confirmed: true }
-      );
-      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ ...result, snapshot: actionsStore.getSnapshot() }));
+      const [toolName, params] =
+        pathname === '/api/actions/call'
+          ? [
+              'realizar_ligacao',
+              {
+                destinatario: String(body.destinatario || ''),
+                canal: body.canal || 'auto',
+                mensagemWhatsapp: text(body.mensagemWhatsapp),
+              },
+            ]
+          : [
+              'acionar_compra_app',
+              {
+                produto: String(body.produto || ''),
+                app: body.app ? resolveShoppingApp(String(body.app)).id : undefined,
+                quantidade: text(body.quantidade),
+                observacao: text(body.observacao),
+              },
+            ];
+      const { status, data } = await runPageAction(toolName as string, params as Record<string, unknown>, body.confirmationId);
+      reply(status, status === 200 ? { ...data, snapshot: actionsStore.getSnapshot() } : data);
     } catch (err: any) {
-      res.writeHead(400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: err?.message || 'Erro ao iniciar ligação' }));
-    }
-    return;
-  }
-
-  if (pathname === '/api/actions/shop' && req.method === 'POST') {
-    try {
-      const rawBody = requestBody;
-      const body = JSON.parse(rawBody.toString('utf8') || '{}');
-      const result = await acionarCompraAppTool.execute(
-        {
-          produto: String(body.produto || ''),
-          app: body.app ? (resolveShoppingApp(String(body.app)).id as any) : undefined,
-          quantidade: body.quantidade ? String(body.quantidade) : undefined,
-          observacao: body.observacao ? String(body.observacao) : undefined,
-        },
-        { interactionId: `ui_shop_${Date.now()}`, timestamp: new Date(), confirmed: true }
-      );
-      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ ...result, snapshot: actionsStore.getSnapshot() }));
-    } catch (err: any) {
-      res.writeHead(400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: err?.message || 'Erro ao acionar compra no app' }));
+      reply(400, { error: err?.message || 'Não foi possível concluir a ação' });
     }
     return;
   }

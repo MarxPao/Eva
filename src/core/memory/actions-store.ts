@@ -288,12 +288,11 @@ export class ActionsStore extends EventEmitter {
     }
 
     const existing = this.findContactExact(input.nome);
-    const matchedByNickname = !!existing && normSearch(existing.nome) !== normSearch(input.nome);
     const now = new Date().toISOString();
     const id = existing ? existing.id : `cnt_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     const item: ContactItem = {
       id,
-      nome: matchedByNickname ? existing.nome : input.nome.trim(),
+      nome: existing ? existing.nome : input.nome.trim(),
       telefone: phone.digits,
       telefoneFormatado: phone.formatted,
       apelido: (input.apelido || existing?.apelido || '').trim(),

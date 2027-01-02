@@ -63,4 +63,72 @@ describe('Confirmação de ação sensível', () => {
     await eva.reset({ sttText: 'Eva, sim.', llmText: 'Que bom!' });
     expect((await eva.voice()).body.reply).toBe('Que bom!');
   }, 20_000);
+
+  it('ligar e comprar pelos botões da página também perguntam antes', async () => {
+    const before = (await eva.get('/api/actions')).recentActions.length;
+    for (const [route, body] of [
+      ['/api/actions/call', { destinatario: '11 90000-0004' }],
+      ['/api/actions/shop', { produto: 'café' }],
+    ] as const) {
+      const asked = await eva.post(route, body);
+      expect(asked.status).toBe(409);
+      expect(asked.body.confirmation.prompt).toMatch(/^Posso/);
+    }
+    expect((await eva.get('/api/actions')).recentActions).toHaveLength(before);
+
+    // A confirmação de uma compra não serve para ligar.
+    const shop = (await eva.post('/api/actions/shop', { produto: 'café' })).body.confirmation;
+    expect((await eva.post('/api/actions/call', { confirmationId: shop.id })).status).toBe(409);
+    expect((await eva.post('/api/actions/shop', { confirmationId: shop.id })).body.sucesso).toBe(true);
+  });
+});
+
+describe('Formulário de contatos', () => {
+  const save = (body: object) => eva.post('/api/actions/contacts', body);
+  const contacts = async () => (await eva.get('/api/actions')).contacts;
+
+  it('mostra o que vai trocar e só troca depois do sim', async () => {
+    // Um contato novo entra direto.
+    const saved = await save({ nome: 'Bia Teste', telefone: '11 90000-0010', apelido: 'Bibi', categoria: 'Trabalho', whatsapp: false });
+    expect(saved.body.success).toBe(true);
+
+    // Repetir o mesmo cadastro não apaga categoria nem WhatsApp.
+    await save({ nome: 'Bia Teste', telefone: '11 90000-0010' });
+    expect((await contacts())[0]).toMatchObject({ categoria: 'Trabalho', whatsapp: false, apelido: 'Bibi' });
+
+    const change = { nome: 'bia teste', telefone: '11 90000-0011', apelido: 'Bia', categoria: 'Família', whatsapp: true };
+    const asked = await save(change);
+    expect(asked.status).toBe(409);
+    for (const text of ['90000-0010', '90000-0011', 'Bibi', 'Trabalho', 'Família', 'WhatsApp']) {
+      expect(asked.body.confirmation.prompt).toContain(text);
+    }
+    expect((await contacts())[0]).toMatchObject({ telefoneFormatado: '(11) 90000-0010', categoria: 'Trabalho' });
+
+    // O "sim" salva o que foi mostrado, não o que vier junto.
+    const ok = await save({ ...change, telefone: '11 90000-0099', confirmationId: asked.body.confirmation.id });
+    expect(ok.body.contact).toMatchObject({ telefoneFormatado: '(11) 90000-0011', categoria: 'Família', whatsapp: true });
+    expect(await contacts()).toHaveLength(1);
+  });
+
+  it('a pergunta antiga não vale depois de uma nova', async () => {
+    const old = (await save({ nome: 'Bia Teste', telefone: '11 90000-0012' })).body.confirmation;
+    const latest = (await save({ nome: 'Bia Teste', telefone: '11 90000-0013' })).body.confirmation;
+    expect((await save({ confirmationId: old.id })).status).toBe(409);
+    expect((await contacts())[0].telefoneFormatado).toBe('(11) 90000-0011');
+    expect((await save({ confirmationId: latest.id })).body.contact.telefoneFormatado).toBe('(11) 90000-0013');
+  });
+
+  it('apagar contato também pergunta', async () => {
+    const id = (await contacts())[0].id;
+    const remove = async (body: object) => {
+      const res = await fetch(`${eva.base}/api/actions/contacts`, { method: 'DELETE', body: JSON.stringify(body) });
+      return { status: res.status, body: (await res.json()) as any };
+    };
+    const asked = await remove({ id });
+    expect(asked.status).toBe(409);
+    expect(asked.body.confirmation.prompt).toContain('Bia Teste');
+    expect(await contacts()).toHaveLength(1);
+    expect((await remove({ confirmationId: asked.body.confirmation.id })).body.success).toBe(true);
+    expect(await contacts()).toHaveLength(0);
+  });
 });
