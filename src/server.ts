@@ -1024,6 +1024,8 @@ function startEsp32Bridge() {
   const wsUrl = `ws://${ESP32_IP}/ws`;
   try {
     const ws = new WebSocket(wsUrl);
+    // Com o padrão ('blob') a leitura é assíncrona e o aviso de fim da fala passa na frente do áudio.
+    ws.binaryType = 'arraybuffer';
 
     ws.onopen = () => {
       if (espWsClient !== ws) return;
