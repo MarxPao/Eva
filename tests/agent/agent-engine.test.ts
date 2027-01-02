@@ -141,7 +141,7 @@ describe('AgentEngine (Loop de Raciocínio da EVA)', () => {
     expect(mockPrimaryLLM.generate).toHaveBeenCalledTimes(1);
   });
 
-  it('deve executar ação crítica quando o usuário já concedeu confirmed: true', async () => {
+  it('deve executar a ação crítica confirmada', async () => {
     const lockToolCallResponse: LLMCompletionResult = {
       content: null,
       toolCalls: [
@@ -166,11 +166,13 @@ describe('AgentEngine (Loop de Raciocínio da EVA)', () => {
       latencyMs: 80,
     };
 
-    vi.mocked(mockPrimaryLLM.generate)
-      .mockResolvedValueOnce(lockToolCallResponse)
-      .mockResolvedValueOnce(confirmSynthesis);
+    // "confirmed" sem dizer qual ação não autoriza o que o modelo resolver pedir
+    vi.mocked(mockPrimaryLLM.generate).mockResolvedValueOnce(lockToolCallResponse);
+    const asked = await engine.run('Sim, pode abrir', [], { confirmed: true });
+    expect(asked.requiresConfirmation).toBe(true);
 
-    const result = await engine.run('Sim, pode abrir', [], { confirmed: true });
+    vi.mocked(mockPrimaryLLM.generate).mockResolvedValueOnce(confirmSynthesis);
+    const result = await engine.confirmAction(asked.pendingConfirmation!);
 
     expect(result.requiresConfirmation).toBe(false);
     expect(result.toolExecutions[0].toolName).toBe('destrancar_fechadura');

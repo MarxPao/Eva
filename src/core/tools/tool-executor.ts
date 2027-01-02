@@ -124,6 +124,7 @@ export class ToolExecutor {
         toolName,
         status: 'failure',
         error: err?.message || String(err),
+        ...(err instanceof ToolExecutionTimeoutError ? { timedOut: true } : {}),
         executionTimeMs: Date.now() - startTime,
       };
     } finally {

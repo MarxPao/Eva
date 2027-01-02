@@ -48,6 +48,7 @@ import { createDefaultVoicePipeline } from './pipeline';
 import { createProtectedServer, escapeHtml } from './server-security';
 import { ChatMessage } from './core/providers/types';
 import { ConfirmationRequest } from './core/tools/types';
+import { PendingConfirmations, readConfirmationAnswer } from './core/tools/pending-confirmations';
 import { isWhisperNoise } from './core/agent/whisper-filter';
 import { PipelineTrace } from './core/instrumentation/trace-logger';
 import { addWavHeader } from './pipeline/audio-transport';
@@ -315,6 +316,30 @@ async function speakQuickFeedback(text: string): Promise<void> {
     broadcastToClients(JSON.stringify({ type: 'speak_text', text }));
     beepOnBoard();
   }
+}
+
+const confirmations = new PendingConfirmations();
+const CONFIRMATION_GONE = 'Essa confirmação não vale mais. Peça de novo, por favor.';
+
+/** Entrega à página a pergunta com o número do pedido; só esse número autoriza a ação. */
+function askConfirmation(request?: ConfirmationRequest) {
+  return request && confirmations.ask(request);
+}
+
+function takeConfirmation(id: unknown, toolName?: string) {
+  const request = confirmations.take(id, toolName);
+  if (request) broadcastToClients(JSON.stringify({ type: 'confirmation_closed', id: request.id }));
+  return request;
+}
+
+/** "Sim" e "não" ditos ou digitados com uma pergunta em aberto. Autorizar é só pela tela. */
+function answerPendingConfirmation(text: string): string | null {
+  const pending = confirmations.current();
+  const answer = pending && readConfirmationAnswer(cleanEvaPrefix(text));
+  if (!answer) return null;
+  if (answer === 'sim') return 'Por segurança, confirme na tela.';
+  takeConfirmation(pending!.id);
+  return 'Tudo bem, não vou fazer.';
 }
 
 /** Sem o serviço de voz a placa não fala: dois toques curtos mostram que a Eva ouviu e algo falhou. */
@@ -917,6 +942,14 @@ async function executeConfirmedVoiceTurn(
   const cleanedPrompt = containsEva ? cleanEvaPrefix(userInputText) : userInputText;
   const effectivePrompt = cleanedPrompt || 'Oi Eva';
 
+  const answer = answerPendingConfirmation(userInputText);
+  if (answer) {
+    broadcastToClients(JSON.stringify({ type: 'voice_interaction', userInputText, reply: answer, audioStreamed: true }));
+    broadcastToClients(JSON.stringify({ type: 'voice_status', state: 'idle', message: 'Pronto para ouvir' }));
+    await speakQuickFeedback(answer);
+    return { userInputText, reply: answer, requiresConfirmation: false, sttMs };
+  }
+
   const currentInteractionId = `voice_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
   const currentAbortController = new AbortController();
 
@@ -1088,13 +1121,15 @@ async function executeConfirmedVoiceTurn(
     `[LATÊNCIA] STT=${sttMs}ms | LLM_1º_Token=${llmFirstTokenMs}ms | 1ª_Voz=${totalTtfaMs}ms | Total=${totalMs}ms`
   );
 
+  const pendingConfirmation = askConfirmation(result.agentResult.pendingConfirmation);
+
   // 7. Transmite a transcrição e a resposta para todos os clientes conectados via SSE
   broadcastToClients(JSON.stringify({
     type: 'voice_interaction',
     userInputText,
     reply: result.agentResult.textResponse,
     requiresConfirmation: result.agentResult.requiresConfirmation,
-    pendingConfirmation: result.agentResult.pendingConfirmation,
+    pendingConfirmation,
     toolExecutions: result.agentResult.toolExecutions,
     telemetry: result.telemetry,
     latencyReport,
@@ -1126,7 +1161,7 @@ async function executeConfirmedVoiceTurn(
     userInputText,
     reply: result.agentResult.textResponse,
     requiresConfirmation: result.agentResult.requiresConfirmation,
-    pendingConfirmation: result.agentResult.pendingConfirmation,
+    pendingConfirmation,
     telemetry: result.telemetry,
     latencyReport,
     hasAudioResponse: !!result.responseAudioBuffer,
@@ -2077,6 +2112,16 @@ const server = createProtectedServer(async (req, res, urlObj, requestBody) => {
     return;
   }
 
+  if (pathname === '/api/confirmations/cancel' && req.method === 'POST') {
+    let id: unknown;
+    try {
+      id = JSON.parse(requestBody.toString('utf8') || '{}').id;
+    } catch {}
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ success: !!takeConfirmation(id) }));
+    return;
+  }
+
   // =========================================================================
   // API: Memória Persistente e Lembretes (/api/memory)
   // =========================================================================
@@ -2372,12 +2417,20 @@ const server = createProtectedServer(async (req, res, urlObj, requestBody) => {
           ? body.history
           : evaStore.getConversationHistory();
       const confirmed: boolean | undefined = body.confirmed;
-      const pendingConfirmation: ConfirmationRequest | undefined = body.pendingConfirmation;
       const streamAudio: boolean = !!body.streamAudio;
 
       if (!message && !confirmed) {
         res.writeHead(400, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: 'Mensagem vazia' }));
+        return;
+      }
+
+      const approved = confirmed ? takeConfirmation(body.confirmationId) : null;
+      const notice = confirmed ? (approved ? null : CONFIRMATION_GONE) : answerPendingConfirmation(message);
+      if (notice) {
+        if (streamAudio) void speakQuickFeedback(notice);
+        res.writeHead(confirmed ? 409 : 200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ reply: notice, requiresConfirmation: false, audioStreamed: streamAudio }));
         return;
       }
 
@@ -2436,8 +2489,8 @@ const server = createProtectedServer(async (req, res, urlObj, requestBody) => {
 
       let pipelineResult;
       try {
-        if (confirmed && pendingConfirmation) {
-          pipelineResult = await voicePipeline.confirmAction(pendingConfirmation, history, {
+        if (approved) {
+          pipelineResult = await voicePipeline.confirmAction(approved, history, {
             synthesizeAudio: streamAudio,
             abortSignal: chatAbortController.signal,
             onSentenceAudio: handleSentenceAudio,
@@ -2492,7 +2545,9 @@ const server = createProtectedServer(async (req, res, urlObj, requestBody) => {
         JSON.stringify({
           reply: pipelineResult.agentResult.textResponse,
           requiresConfirmation: pipelineResult.agentResult.requiresConfirmation,
-          pendingConfirmation: pipelineResult.agentResult.pendingConfirmation,
+          pendingConfirmation: chatAbortController.signal.aborted
+            ? undefined
+            : askConfirmation(pipelineResult.agentResult.pendingConfirmation),
           toolExecutions: pipelineResult.agentResult.toolExecutions,
           telemetry: pipelineResult.telemetry,
           audioStreamed: hasDispatchedFirstAudio,

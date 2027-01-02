@@ -3626,6 +3626,7 @@
       }
 
       function openSecurityModal(promptText, pendingAction) {
+        if (state.pendingAction !== pendingAction) state.pendingAction?.answer?.(false);
         state.pendingAction = pendingAction;
         document.getElementById('modal-desc').textContent = promptText;
         document.getElementById('modal-confirm').classList.add('open');
@@ -3635,9 +3636,40 @@
         document.getElementById('modal-confirm').classList.remove('open');
       }
 
+      /** Pergunta na tela e devolve true só se a pessoa autorizar este pedido. */
+      function askOnScreen(confirmation) {
+        return new Promise((resolve) => {
+          openSecurityModal(confirmation.prompt, { ...confirmation, answer: resolve });
+        });
+      }
+
+      /** Envia a ação; se o servidor pedir confirmação, pergunta e só repete com o "sim". */
+      async function sendConfirmable(url, method, body) {
+        for (let payload = body; ; ) {
+          const res = await fetch(url, {
+            method,
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+          });
+          const data = await res.json();
+          if (!data.confirmation) return { ok: res.ok, data };
+          if (!(await askOnScreen(data.confirmation))) return { ok: false, cancelled: true, data: {} };
+          payload = { confirmationId: data.confirmation.id };
+        }
+      }
+
       document.getElementById('btn-modal-cancel').addEventListener('click', () => {
+        const pending = state.pendingAction;
         state.pendingAction = null;
         closeSecurityModal();
+        pending?.answer?.(false);
+        if (pending?.id) {
+          fetch('/api/confirmations/cancel', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ id: pending.id }),
+          }).catch(() => {});
+        }
         appendChatMessage('system', 'Ação sensível cancelada.');
       });
 
@@ -3647,6 +3679,10 @@
         closeSecurityModal();
         if (!pending) return;
         state.pendingAction = null;
+        if (pending.answer) {
+          pending.answer(true);
+          return;
+        }
         streamedChunksCount = 0;
         setOrbStatus('Executando ação autorizada...', 'warn', 'processing');
 
@@ -3654,10 +3690,10 @@
           const res = await fetch('/api/chat', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ confirmed: true, pendingConfirmation: pending, streamAudio: true }),
+            body: JSON.stringify({ confirmed: true, confirmationId: pending.id, streamAudio: true }),
           });
           const data = await res.json();
-          if (pending.toolName === 'destrancar_fechadura') {
+          if (data.toolExecutions?.some((t) => t.toolName === 'destrancar_fechadura' && t.status === 'success' && t.data?.sucesso !== false)) {
             document.getElementById('tile-lock-sub').textContent = 'Destrancada';
             state.devices.lock = true;
           }
@@ -5923,12 +5959,15 @@
               bDel.type = 'button';
               bDel.style.cssText = 'min-height:28px;padding:3px 8px;font-size:0.74rem;';
               bDel.textContent = '×';
+              bDel.setAttribute('aria-label', `Apagar ${c.nome}`);
               bDel.onclick = async () => {
-                await fetch('/api/actions/contacts', {
-                  method: 'DELETE',
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({ id: c.id }),
-                }).catch(() => {});
+                try {
+                  const { ok, cancelled, data } = await sendConfirmable('/api/actions/contacts', 'DELETE', { id: c.id });
+                  if (ok && data.snapshot) renderActionsData(data.snapshot);
+                  else if (!cancelled) showToast(data.error || 'Não foi possível apagar o contato.');
+                } catch (err) {
+                  showToast(`Erro ao apagar: ${err.message}`);
+                }
               };
               acts.append(bTel, bWa, bDel);
               row.append(main, acts);
@@ -6015,12 +6054,8 @@
 
       async function triggerDirectCall(destinatario, canal = 'auto') {
         try {
-          const res = await fetch('/api/actions/call', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ destinatario, canal }),
-          });
-          const data = await res.json();
+          const { cancelled, data } = await sendConfirmable('/api/actions/call', 'POST', { destinatario, canal });
+          if (cancelled) return;
           if (data.sucesso) {
             showToast(`Ligação acionada para ${data.nome} (${data.telefone}) via ${data.canal}.`);
             if (data.snapshot) renderActionsData(data.snapshot);
@@ -6047,13 +6082,19 @@
         const telefone = document.getElementById('cnt-phone-input').value.trim();
         const apelido = document.getElementById('cnt-nick-input').value.trim();
         if (!nome || !telefone) return;
-        const res = await fetch('/api/actions/contacts', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ nome, telefone, apelido }),
-        });
-        const data = await res.json();
-        if (res.ok) {
+        let result;
+        try {
+          result = await sendConfirmable('/api/actions/contacts', 'POST', { nome, telefone, apelido });
+        } catch (err) {
+          showToast(`Erro ao salvar contato: ${err.message}`);
+          return;
+        }
+        const { ok, cancelled, data } = result;
+        if (cancelled) {
+          showToast('Nada foi trocado.');
+          return;
+        }
+        if (ok) {
           document.getElementById('cnt-name-input').value = '';
           document.getElementById('cnt-phone-input').value = '';
           document.getElementById('cnt-nick-input').value = '';
@@ -6078,13 +6119,16 @@
         const quantidade = document.getElementById('appshop-qty-input').value.trim();
         const observacao = document.getElementById('appshop-obs-input').value.trim();
         if (!produto) return;
-        const res = await fetch('/api/actions/shop', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ produto, app: selectedShopStore, quantidade, observacao }),
-        });
-        const data = await res.json();
-        if (res.ok && data.sucesso) {
+        let result;
+        try {
+          result = await sendConfirmable('/api/actions/shop', 'POST', { produto, app: selectedShopStore, quantidade, observacao });
+        } catch (err) {
+          showToast(`Erro ao abrir loja: ${err.message}`);
+          return;
+        }
+        const { ok, cancelled, data } = result;
+        if (cancelled) return;
+        if (ok && data.sucesso) {
           document.getElementById('appshop-prod-input').value = '';
           document.getElementById('appshop-qty-input').value = '';
           document.getElementById('appshop-obs-input').value = '';
@@ -7100,6 +7144,16 @@
               appendChatMessage('system', `Lembrete disparado: ${d.reminder.texto}`);
               appendLog('LEMBRETE', d.reminder.texto);
               loadMemory();
+              return;
+            }
+
+            if (d.type === 'confirmation_closed') {
+              // Respondida por voz ou em outra aba: esta pergunta não vale mais.
+              if (d.id && state.pendingAction?.id === d.id) {
+                state.pendingAction.answer?.(false);
+                state.pendingAction = null;
+                closeSecurityModal();
+              }
               return;
             }
 

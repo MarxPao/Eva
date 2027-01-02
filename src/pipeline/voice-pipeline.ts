@@ -363,6 +363,7 @@ export class VoicePipeline {
       ttsLatencyMs = Date.now() - ttsStartTime;
       responseAudioBuffer = ttsResult?.audioBuffer;
       ttsChars = ttsResult?.characterCount ?? 0;
+      if (responseAudioBuffer) options.onSentenceAudio?.(responseAudioBuffer, 0);
     }
 
     const totalLatencyMs = Date.now() - totalStartTime;

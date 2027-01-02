@@ -21,6 +21,8 @@ export interface ToolExecutionResult<T = unknown> {
   status: 'success' | 'failure' | 'confirmation_required';
   data?: T;
   error?: string;
+  /** Parou de esperar: a ação pode ter acontecido mesmo assim. */
+  timedOut?: boolean;
   confirmation?: ConfirmationRequest;
   executionTimeMs: number;
 }

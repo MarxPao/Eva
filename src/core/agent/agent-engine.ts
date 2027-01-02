@@ -179,7 +179,7 @@ export class AgentEngine {
     const context: ToolExecutionContext = {
       interactionId,
       userId: options.userId,
-      confirmed: options.confirmed,
+      confirmed: false, // só a ação pendente, abaixo, roda autorizada
       timestamp: new Date(),
     };
 
@@ -235,11 +235,8 @@ export class AgentEngine {
         role: 'system',
         content: execResult.status === 'success'
           ? `[EVENTO DE SISTEMA]: A ação sensível '${pending.toolName}' foi expressamente confirmada e executada com resultado: ${JSON.stringify(execResult.data)}. Responda em linguagem falada concisa e amigável, de acordo com esse resultado.`
-          : `[EVENTO DE SISTEMA]: O usuário confirmou a ação '${pending.toolName}', mas ela FALHOU: ${execResult.error}. Diga que não foi possível concluir, em linguagem falada concisa.`,
+          : `[EVENTO DE SISTEMA]: O usuário confirmou a ação '${pending.toolName}', mas ela FALHOU: ${execResult.error} ${execResult.timedOut ? 'Ela pode ter sido feita mesmo assim: diga que não sabe se deu certo e peça para conferir antes de repetir' : 'Diga que não foi possível concluir'}, em linguagem falada concisa.`,
       });
-
-      // O "sim" valeu para esta ação; qualquer outra que o modelo pedir precisa de nova confirmação
-      context.confirmed = false;
     }
 
     // Se o usuário enviou uma fala longa/complexa (Modo Escuta Longa ou discurso), permite resposta proporcionalmente completa
@@ -396,7 +393,6 @@ DIRETRIZES DE REFATORAÇÃO:
         );
 
         toolExecutions.push(execResult);
-        context.confirmed = false; // uma confirmação autoriza uma única execução
 
         // Verificação de Human-in-the-Loop (SafetyGate)
         if (execResult.status === 'confirmation_required' && execResult.confirmation) {
