@@ -40,3 +40,28 @@ describe('horário não entendido', () => {
     expect(lifeOsStore.findEventCandidates('Aula')).toHaveLength(0);
   });
 });
+
+describe('nome que não aponta para um só', () => {
+  it('cronômetro: nome errado não mexe em outro; sem nome só vale se houver um', async () => {
+    lifeOsStore.startTimer(60_000, 'Bolo');
+    expect((await run('gerenciar_cronometro', { acao: 'cancelar', rotulo: 'Café' })).sucesso).toBe(false);
+    expect(lifeOsStore.listTimers(false)).toHaveLength(1);
+    expect((await run('gerenciar_cronometro', { acao: 'pausar', rotulo: 'cronômetro' })).cronometro.rotulo).toBe('Bolo');
+
+    lifeOsStore.startTimer(60_000, 'Chá');
+    expect((await run('gerenciar_cronometro', { acao: 'cancelar' })).mensagem).toMatch(/Bolo.*Chá|Chá.*Bolo/);
+    expect(lifeOsStore.listTimers(false)).toHaveLength(2);
+    expect((await run('gerenciar_cronometro', { acao: 'cancelar', rotulo: 'chá' })).sucesso).toBe(true);
+  });
+
+  it('despertador: pergunta qual quando há mais de um, e aceita o horário falado', async () => {
+    await run('gerenciar_despertador', { acao: 'criar', horario: '07:00' });
+    await run('gerenciar_despertador', { acao: 'criar', horario: '19:00' });
+    const out = await run('gerenciar_despertador', { acao: 'remover', rotulo: 'despertador' });
+    expect(out).toMatchObject({ sucesso: false });
+    expect(out.mensagem).toMatch(/07:00.*19:00/);
+    expect(lifeOsStore.listAlarms()).toHaveLength(2);
+    expect((await run('gerenciar_despertador', { acao: 'remover', horario: '7 da noite' })).sucesso).toBe(true);
+    expect(lifeOsStore.listAlarms().map((a) => a.horario)).toEqual(['07:00']);
+  });
+});

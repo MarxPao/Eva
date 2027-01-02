@@ -1,7 +1,7 @@
 import { EventEmitter } from 'events';
 import { DatabaseSync } from 'node:sqlite';
 import { evaStore } from './eva-store';
-import { formatDateIso, normalizeDatePt, normalizeTimePt, normSearch, pad2, parseWeekdaysPt } from './pt-datetime';
+import { formatDateIso, normalizeDatePt, normalizeTimePt, normSearch, pad2, parseClockPt, parseWeekdaysPt } from './pt-datetime';
 
 export { formatDateIso, normalizeDatePt, normalizeTimePt };
 
@@ -350,6 +350,25 @@ export class LifeOsStore extends EventEmitter {
     }));
   }
 
+  /** Despertadores a que o nome ou o horário falado pode se referir; sem nenhum dos dois, todos. */
+  public findAlarmCandidates(name?: string, time?: string): AlarmItem[] {
+    const all = this.listAlarms();
+    const clock = time?.trim() ? parseClockPt(time, true) : null;
+    const atTime = (list: AlarmItem[]) =>
+      clock ? list.filter((a) => a.horario === `${pad2(clock.hour)}:${pad2(clock.minute)}`) : list;
+    if (!name?.trim()) return time?.trim() && !clock ? [] : atTime(all);
+    const named = findCandidates(all, name, (a) => a.rotulo);
+    return named.length > 0 ? atTime(named) : clock ? atTime(all) : [];
+  }
+
+  /** Cronômetros ativos a que o nome pode se referir; sem nome (ou só "cronômetro"), todos. */
+  public findTimerCandidates(name?: string, now: Date = new Date()): TimerItem[] {
+    const active = this.listTimers(false, now);
+    const named = findCandidates(active, name || '', (t) => t.rotulo);
+    const generic = /^(o |meu )?(cronometro|timer|temporizador)?$/.test(normSearch(name || ''));
+    return named.length === 0 && generic ? active : named;
+  }
+
   public toggleAlarm(idOrQuery: string, forceActive?: boolean, now: Date = new Date()): AlarmItem | null {
     const all = this.listAlarms();
     const target = findItem(all, idOrQuery, (a) => a.rotulo) || findItem(all, idOrQuery, (a) => a.horario);
@@ -456,10 +475,9 @@ export class LifeOsStore extends EventEmitter {
     const active = this.listTimers(false, now);
     if (active.length === 0) return null;
     const q = normSearch(idOrQuery || '');
-    const found = findItem(active, q ? idOrQuery! : '', (t) => t.rotulo);
-    // Um id que não está ativo é de um cronômetro já encerrado: não vale para outro.
-    if (!found && q.startsWith('tmr_')) return null;
-    const target = found || active[0];
+    // Um nome que não bate não pode mexer em outro cronômetro; sem nome, só vale se houver um.
+    const target = q ? findItem(active, idOrQuery!, (t) => t.rotulo) : active.length === 1 ? active[0] : undefined;
+    if (!target) return null;
 
     if (action === 'pausar' && target.status === 'rodando') {
       const rem = target.terminaEmIso ? Math.max(0, Date.parse(target.terminaEmIso) - now.getTime()) : target.restanteMs;

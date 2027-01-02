@@ -78,6 +78,15 @@ export const gerenciarDespertadorTool: ToolDefinition<z.infer<typeof GerenciarDe
   description: 'Marca, lista, ativa, desativa ou remove despertadores locais (com alerta falado automático).',
   sensitivity: 'low',
   requiresConfirmation: false,
+  resolveTarget: (params) => {
+    if (params.acao === 'listar' || params.acao === 'criar') return { params };
+    const picked = pickSingleTarget(
+      lifeOsStore.findAlarmCandidates(params.rotulo, params.horario),
+      (a) => `${a.rotulo} das ${a.horario}`,
+      'Despertador não encontrado.'
+    );
+    return 'target' in picked ? { params: { ...params, rotulo: picked.target.id } } : picked;
+  },
   schema: GerenciarDespertadorSchema,
   execute: async (params) => {
     if (params.acao === 'listar') {
@@ -120,6 +129,15 @@ export const gerenciarCronometroTool: ToolDefinition<z.infer<typeof GerenciarCro
   description: 'Inicia, lista, pausa, retoma ou cancela cronômetros regressivos (temporizadores) com aviso sonoro ao finalizar.',
   sensitivity: 'low',
   requiresConfirmation: false,
+  resolveTarget: (params) => {
+    if (params.acao === 'listar' || params.acao === 'iniciar') return { params };
+    const picked = pickSingleTarget(
+      lifeOsStore.findTimerCandidates(params.rotulo),
+      (t) => `${t.rotulo}, faltando ${Math.ceil(t.restanteMs / 1000)} segundos`,
+      'Nenhum cronômetro ativo encontrado com esse nome.'
+    );
+    return 'target' in picked ? { params: { ...params, rotulo: picked.target.id } } : picked;
+  },
   schema: GerenciarCronometroSchema,
   execute: async (params) => {
     if (params.acao === 'listar') {
