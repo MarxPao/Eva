@@ -1,7 +1,13 @@
 import { z } from 'zod';
 import { ToolDefinition } from '../../core/tools/types';
 import { lifeOsStore, parseDurationMs } from '../../core/memory/life-os-store';
+import { parseClockPt } from '../../core/memory/pt-datetime';
 import { pickSingleTarget } from '../ambiguity';
+
+const unclearTime = (horario: string) => ({
+  sucesso: false,
+  erro: `Nada foi salvo: não entendi o horário "${horario}". Pergunte ao usuário o horário certo.`,
+});
 
 // =========================================================================
 // 1. EVENTOS NA AGENDA
@@ -45,6 +51,7 @@ export const gerenciarEventosTool: ToolDefinition<z.infer<typeof GerenciarEvento
       return { sucesso: ok, mensagem: ok ? 'Evento removido da agenda.' : 'Evento não encontrado.' };
     }
     if (!params.titulo) return { sucesso: false, erro: 'Informe o título do evento.' };
+    if (params.hora && !parseClockPt(params.hora, true)) return unclearTime(params.hora);
     const evento = lifeOsStore.addEvent({
       titulo: params.titulo,
       data: params.data || 'hoje',
@@ -79,6 +86,7 @@ export const gerenciarDespertadorTool: ToolDefinition<z.infer<typeof GerenciarDe
     }
     if (params.acao === 'criar') {
       if (!params.horario) return { sucesso: false, erro: 'Informe o horário do despertador.' };
+      if (!parseClockPt(params.horario, true)) return unclearTime(params.horario);
       const alarm = lifeOsStore.addAlarm({
         horario: params.horario,
         rotulo: params.rotulo,

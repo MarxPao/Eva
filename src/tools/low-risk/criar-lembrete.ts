@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { ToolDefinition } from '../../core/tools/types';
-import { evaStore } from '../../core/memory/eva-store';
+import { evaStore, parseReminderTime } from '../../core/memory/eva-store';
 
 export const CriarLembreteSchema = z.object({
   texto: z.string().min(1, 'A descrição do lembrete é obrigatória').describe('Texto ou assunto do lembrete'),
@@ -10,12 +10,14 @@ export const CriarLembreteSchema = z.object({
 export type CriarLembreteParams = z.infer<typeof CriarLembreteSchema>;
 
 export interface LembreteResult {
-  id: string;
-  texto: string;
-  quando: string;
-  status: 'agendado';
-  criadoEm: string;
-  disparoPrevisto: string | null;
+  sucesso: boolean;
+  erro?: string;
+  id?: string;
+  texto?: string;
+  quando?: string;
+  status?: 'agendado';
+  criadoEm?: string;
+  disparoPrevisto?: string | null;
 }
 
 export const criarLembreteTool: ToolDefinition<CriarLembreteParams, LembreteResult> = {
@@ -25,8 +27,16 @@ export const criarLembreteTool: ToolDefinition<CriarLembreteParams, LembreteResu
   requiresConfirmation: false,
   schema: CriarLembreteSchema,
   execute: async (params) => {
+    // Sem um horário futuro o lembrete nunca tocaria: melhor perguntar do que prometer.
+    if (!parseReminderTime(params.quando)) {
+      return {
+        sucesso: false,
+        erro: `Nada foi salvo: não entendi o horário "${params.quando}" ou ele já passou. Pergunte ao usuário o dia e o horário.`,
+      };
+    }
     const saved = evaStore.addReminder(params.texto, params.quando);
     return {
+      sucesso: true,
       id: saved.id,
       texto: saved.texto,
       quando: saved.quando,

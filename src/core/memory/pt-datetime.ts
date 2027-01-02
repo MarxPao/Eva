@@ -118,10 +118,13 @@ export function parseClockPt(raw: string, allowBareNumber = false): { hour: numb
 
 /**
  * Normaliza horários ("7h", "7h30", "07:30", "3 da tarde") para HH:MM.
+ * Sem horário nenhum vale 09:00. Recusa o que não entende: inventar um horário faria o alarme tocar na hora errada.
  */
 export function normalizeTimePt(raw: string): string {
+  if (!raw.trim()) return '09:00';
   const clock = parseClockPt(raw, true);
-  return clock ? `${pad2(clock.hour)}:${pad2(clock.minute)}` : '09:00';
+  if (!clock) throw new Error(`Nada foi salvo: não entendi o horário "${raw}". Diga, por exemplo, "07:30".`);
+  return `${pad2(clock.hour)}:${pad2(clock.minute)}`;
 }
 
 /** Indica se o texto escolhe um dia, e não só um horário. */
