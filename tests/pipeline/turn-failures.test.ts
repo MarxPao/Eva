@@ -4,6 +4,7 @@ import { FallbackOrchestrator } from '../../src/core/providers/fallback-orchestr
 import { LLMCompletionOptions, LLMCompletionResult, LLMProvider, TTSProvider } from '../../src/core/providers/types';
 import { ToolExecutor } from '../../src/core/tools/tool-executor';
 import { VoicePipeline } from '../../src/pipeline/voice-pipeline';
+import { lifeOsStore } from '../../src/core/memory/life-os-store';
 import { createDefaultToolRegistry } from '../../src/tools';
 
 beforeEach(() => {
@@ -128,6 +129,14 @@ describe('Falha do modelo de linguagem', () => {
     expect(res.agentResult.failed).toBeFalsy();
     expect(res.agentResult.textResponse).toBe('');
     expect(spoken).toEqual([]);
+  });
+
+  it('interrupção enquanto o modelo decide: a ferramenta pedida não é executada', async () => {
+    const abort = new AbortController();
+    const late: Step = async () => { abort.abort(); return done(null, call('gerenciar_tarefas', { acao: 'adicionar', titulo: 'nao devia existir' })); };
+    const res = await setup([[late]]).say('anota uma tarefa', { abortSignal: abort.signal });
+    expect(res.agentResult.toolExecutions).toEqual([]);
+    expect(lifeOsStore.listTasks().some((t) => t.titulo === 'nao devia existir')).toBe(false);
   });
 });
 

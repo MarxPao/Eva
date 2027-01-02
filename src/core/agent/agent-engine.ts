@@ -320,6 +320,9 @@ DIRETRIZES DE REFATORAÇÃO:
         break;
       }
 
+      // Um pedido interrompido não pode mais agir, mesmo que o modelo já tenha escolhido a ferramenta.
+      if (options.abortSignal?.aborted) break;
+
       lastProviderUsed = orchestratorResult.providerUsed;
       if (orchestratorResult.fallbackTriggered) {
         fallbackTriggered = true;
@@ -344,6 +347,7 @@ DIRETRIZES DE REFATORAÇÃO:
 
       // Verifica antecipadamente se alguma ferramenta chamada requer confirmação
       for (const toolCall of llmResult.toolCalls) {
+        if (options.abortSignal?.aborted) break;
         notify({
           type: 'tool_call_start',
           toolName: toolCall.name,
