@@ -37,3 +37,16 @@ describe('Áudio que a placa manda por HTTP, sem dizer o modo', () => {
     expect(eva.spoken()).toEqual([]);
   });
 });
+
+describe('Interrupção de um turno demorado', () => {
+  it('pedido novo cancela o anterior mesmo depois de vários segundos pensando', async () => {
+    eva.setMode({ llmDelayMs: 7_000, llmText: 'Resposta antiga e atrasada.' });
+    const first = eva.post('/api/chat', { message: 'Me conta uma história', streamAudio: true });
+    await sleep(4_500); // mais que a janela inicial de fala
+    eva.setMode({ llmText: 'Resposta nova.' });
+    await eva.post('/api/chat', { message: 'Deixa pra lá, que dia é hoje', streamAudio: true });
+    expect((await first).body.reply).toBe('');
+    await sleep(100);
+    expect(eva.spoken()).toEqual(['MP3:Resposta nova.']);
+  }, 15_000);
+});

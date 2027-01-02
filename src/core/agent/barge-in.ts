@@ -7,6 +7,8 @@ export interface ActiveInteractionState {
   abortController: AbortController;
   prompt: string;
   partialReply: string;
+  /** A resposta ainda está sendo preparada, por mais que demore. */
+  isProcessing: boolean;
   isSpeaking: boolean;
   speakingUntil: number;
 }

@@ -415,18 +415,19 @@ export function interruptActiveInteraction(newPrompt?: string): {
   previousPrompt?: string;
   partialReply?: string;
 } {
-  const isCurrentlySpeaking = !!(
+  const isInterruptible = !!(
     activeInteraction &&
-    activeInteraction.isSpeaking &&
-    Date.now() < activeInteraction.speakingUntil
+    (activeInteraction.isProcessing ||
+      (activeInteraction.isSpeaking && Date.now() < activeInteraction.speakingUntil))
   );
 
-  if (activeInteraction && isCurrentlySpeaking) {
+  if (activeInteraction && isInterruptible) {
     const prevPrompt = activeInteraction.prompt;
     const prevReply = activeInteraction.partialReply;
 
     console.log(`[BARGE-IN] ⚡ Interrupção acionada! Interrompendo resposta anterior: "${prevPrompt}"`);
     activeInteraction.abortController.abort();
+    activeInteraction.isProcessing = false;
     activeInteraction.isSpeaking = false;
     activeInteraction.speakingUntil = 0;
     lastSpeakerActiveTime = 0;
@@ -826,6 +827,7 @@ async function executeConfirmedVoiceTurn(
     abortController: currentAbortController,
     prompt: userInputText,
     partialReply: '',
+    isProcessing: true,
     isSpeaking: true,
     speakingUntil: Date.now() + 15000,
   };
@@ -899,6 +901,7 @@ async function executeConfirmedVoiceTurn(
     });
   } catch (err) {
     if (activeInteraction && activeInteraction.id === currentInteractionId) {
+      activeInteraction.isProcessing = false;
       activeInteraction.isSpeaking = false;
       activeInteraction.speakingUntil = 0;
     }
@@ -932,6 +935,7 @@ async function executeConfirmedVoiceTurn(
     : Math.max(2500, Math.round(textLen * 60 + 1200));
 
   if (activeInteraction && activeInteraction.id === currentInteractionId) {
+    activeInteraction.isProcessing = false;
     activeInteraction.speakingUntil = Date.now() + estDurationMs;
     activeInteraction.isSpeaking = true;
     const interactionIdToClear = currentInteractionId;
@@ -2266,7 +2270,7 @@ const server = createProtectedServer(async (req, res, urlObj, requestBody) => {
       }
 
       const isSpeakingNow = !!(
-        (activeInteraction && (activeInteraction.isSpeaking || Date.now() < activeInteraction.speakingUntil)) ||
+        (activeInteraction && (activeInteraction.isProcessing || activeInteraction.isSpeaking || Date.now() < activeInteraction.speakingUntil)) ||
         Date.now() < lastSpeakerActiveTime
       );
       const isEvaCommand = hasEvaWakeWord(message);
@@ -2285,6 +2289,7 @@ const server = createProtectedServer(async (req, res, urlObj, requestBody) => {
         abortController: chatAbortController,
         prompt: message,
         partialReply: '',
+        isProcessing: true,
         isSpeaking: true,
         speakingUntil: Date.now() + 4000,
       };
@@ -2297,6 +2302,10 @@ const server = createProtectedServer(async (req, res, urlObj, requestBody) => {
       const handleSentenceAudio = streamAudio
         ? (audioChunk: Buffer, sentenceIndex: number) => {
             if (chatAbortController.signal.aborted) return;
+            if (activeInteraction?.id === currentInteractionId) {
+              activeInteraction.speakingUntil =
+                Math.max(activeInteraction.speakingUntil, Date.now()) + Math.round((audioChunk.length / 6000) * 1000);
+            }
             if (!hasDispatchedFirstAudio) {
               hasDispatchedFirstAudio = true;
               ttsFirstAudioMs = Date.now() - tChatStart;
@@ -2314,30 +2323,34 @@ const server = createProtectedServer(async (req, res, urlObj, requestBody) => {
         : undefined;
 
       let pipelineResult;
-      if (confirmed && pendingConfirmation) {
-        pipelineResult = await voicePipeline.confirmAction(pendingConfirmation, history, {
-          synthesizeAudio: streamAudio,
-          abortSignal: chatAbortController.signal,
-          onSentenceAudio: handleSentenceAudio,
-        });
-      } else {
-        pipelineResult = await voicePipeline.processText(message, history, {
-          synthesizeAudio: streamAudio,
-          abortSignal: chatAbortController.signal,
-          interruptedFrom: interruption.wasInterrupted ? {
-            previousPrompt: interruption.previousPrompt || '',
-            partialResponse: interruption.partialReply || '',
-          } : undefined,
-          onToken: (token) => {
-            if (!llmFirstTokenMs && token) {
-              llmFirstTokenMs = Date.now() - tChatStart;
-            }
-            if (activeInteraction && activeInteraction.id === currentInteractionId) {
-              activeInteraction.partialReply += token;
-            }
-          },
-          onSentenceAudio: handleSentenceAudio,
-        });
+      try {
+        if (confirmed && pendingConfirmation) {
+          pipelineResult = await voicePipeline.confirmAction(pendingConfirmation, history, {
+            synthesizeAudio: streamAudio,
+            abortSignal: chatAbortController.signal,
+            onSentenceAudio: handleSentenceAudio,
+          });
+        } else {
+          pipelineResult = await voicePipeline.processText(message, history, {
+            synthesizeAudio: streamAudio,
+            abortSignal: chatAbortController.signal,
+            interruptedFrom: interruption.wasInterrupted ? {
+              previousPrompt: interruption.previousPrompt || '',
+              partialResponse: interruption.partialReply || '',
+            } : undefined,
+            onToken: (token) => {
+              if (!llmFirstTokenMs && token) {
+                llmFirstTokenMs = Date.now() - tChatStart;
+              }
+              if (activeInteraction && activeInteraction.id === currentInteractionId) {
+                activeInteraction.partialReply += token;
+              }
+            },
+            onSentenceAudio: handleSentenceAudio,
+          });
+        }
+      } finally {
+        if (activeInteraction?.id === currentInteractionId) activeInteraction.isProcessing = false;
       }
 
       if (message && pipelineResult.agentResult.textResponse && !pipelineResult.agentResult.failed) {
