@@ -28,3 +28,12 @@ describe('Áudio vazio', () => {
     expect(eva.spoken()).toEqual([]);
   });
 });
+
+describe('Áudio que a placa manda por HTTP, sem dizer o modo', () => {
+  it('conversa da sala sem chamar a Eva não vira comando', async () => {
+    eva.setMode({ sttText: 'Apaga a luz da sala agora.' });
+    const { body } = await eva.post('/api/pipeline/voice', new Uint8Array(4000).fill(9));
+    expect(body).toMatchObject({ ignored: true, reason: 'missing_wake_word' });
+    expect(eva.spoken()).toEqual([]);
+  });
+});

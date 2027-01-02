@@ -2499,7 +2499,8 @@ const server = createProtectedServer(async (req, res, urlObj, requestBody) => {
       const vadElapsed = vadElapsedHeader ? Number(vadElapsedHeader) : 0;
       trace.mark('t0', t1 - vadElapsed);
 
-      const wakeMode = String(req.headers['x-wake-word-mode'] || 'direct').toLowerCase();
+      // A placa não informa o modo: sem ele, só vale fala que chama a Eva pelo nome.
+      const wakeMode = String(req.headers['x-wake-word-mode'] || 'required').toLowerCase();
       const source = String(req.headers['x-voice-source'] || 'http');
 
       // Adiciona cabeçalho WAV apenas se o hardware enviou PCM bruto (preserva WAV, WebM, Ogg, MP4)
@@ -2508,7 +2509,7 @@ const server = createProtectedServer(async (req, res, urlObj, requestBody) => {
       }
 
       const responsePayload = await processVoiceAudioBuffer(audioBuffer, trace, {
-        wakeWordRequired: wakeMode === 'required',
+        wakeWordRequired: wakeMode !== 'direct',
         source,
         pressedButton,
       });
