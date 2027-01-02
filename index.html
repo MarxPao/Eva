@@ -7135,7 +7135,9 @@
         loadLifeOs();
       loadActionsData();
       loadYouTubeAuthStatus();
-        const todayIso = new Date().toISOString().slice(0, 10);
+        // Data local: em UTC, depois das 21h o formulário já abriria no dia seguinte.
+        const today = new Date();
+        const todayIso = [today.getFullYear(), today.getMonth() + 1, today.getDate()].map((n) => String(n).padStart(2, '0')).join('-');
         const evtDateEl = document.getElementById('evt-date-input');
         const bilDueEl = document.getElementById('bil-due-input');
         if (evtDateEl && !evtDateEl.value) evtDateEl.value = todayIso;
