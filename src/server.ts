@@ -27,6 +27,23 @@ console.error = (...args: any[]) => {
   } catch {}
 };
 
+// Uma falha solta (biblioteca de voz, rede) fica no registro; a Eva continua atendendo.
+let serverReady = false;
+process.on('unhandledRejection', (reason) => console.error('[Processo] Falha não tratada:', reason));
+process.on('uncaughtException', (err: NodeJS.ErrnoException) => {
+  if (serverReady) {
+    console.error('[Processo] Erro não tratado:', err);
+    return;
+  }
+  // Sem terminar de subir não há o que manter de pé.
+  console.error(
+    err.code === 'EADDRINUSE'
+      ? `[Processo] A porta ${process.env.PORT || '8080'} já está ocupada. A Eva já está aberta em outra janela?`
+      : err
+  );
+  process.exit(1);
+});
+
 import { createDefaultVoicePipeline } from './pipeline';
 import { createProtectedServer, escapeHtml } from './server-security';
 import { ChatMessage } from './core/providers/types';
@@ -157,9 +174,18 @@ function saveAudioTuning(): void {
   }
 }
 
+/** Cerca de meia hora de fala em MP3: uma página com isto parado não está mais ouvindo. */
+const MAX_PAGE_BACKLOG_BYTES = 12 * 1024 * 1024;
+
 function broadcastToClients(data: string) {
   for (const client of sseClients) {
     try {
+      if (client.writableLength > MAX_PAGE_BACKLOG_BYTES) {
+        console.warn('[SSE] Uma página parou de ler os eventos e foi desligada; ela reconecta sozinha.');
+        sseClients.delete(client);
+        client.destroy();
+        continue;
+      }
       client.write(`data: ${data}\n\n`);
     } catch {
       sseClients.delete(client);
@@ -2642,6 +2668,7 @@ const server = createProtectedServer(async (req, res, urlObj, requestBody) => {
 });
 
 server.listen(PORT, '0.0.0.0', () => {
+  serverReady = true;
   console.log(`\n======================================================`);
   console.log(`🚀 EVA Voice Assistant Engine rodando na porta ${PORT}`);
   console.log(`🔗 Interface Web: http://localhost:${PORT}`);

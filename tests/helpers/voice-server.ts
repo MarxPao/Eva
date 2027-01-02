@@ -169,7 +169,10 @@ export class VoiceServer {
     child.stdout!.on('data', (d) => (this.output += d));
     child.stderr!.on('data', (d) => (this.output += d));
     await waitFor(
-      () => fetch(`${this.base}/api/status`).then((r) => r.ok, () => false),
+      () => {
+        if (child.exitCode !== null) throw new Error('encerrou');
+        return fetch(`${this.base}/api/status`).then((r) => r.ok, () => false);
+      },
       'o servidor subir',
       20_000
     ).catch(() => {
