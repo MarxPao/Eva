@@ -503,6 +503,7 @@ function isContainerAudio(buf: Buffer): boolean {
   return false;
 }
 
+const NOTHING_HEARD_NOTICE = 'Não ouvi nada. Pode repetir?';
 const TRANSCRIPTION_FAILURE_COOLDOWN_MS = 60_000;
 let lastTranscriptionFailureNoticeAt = 0;
 
@@ -525,7 +526,7 @@ function reportTranscriptionFailure(continuousListening: boolean): void {
 async function processVoiceAudioBuffer(
   audioBuffer: Buffer,
   trace: PipelineTrace,
-  opts: { wakeWordRequired?: boolean; source?: string } = {}
+  opts: { wakeWordRequired?: boolean; source?: string; pressedButton?: boolean } = {}
 ) {
   const tStart = Date.now();
   broadcastToClients(JSON.stringify({
@@ -577,6 +578,8 @@ async function processVoiceAudioBuffer(
       state: 'idle',
       message: 'Pronto para ouvir',
     }));
+    // Só quem apertou o botão espera resposta; no microfone aberto isto é ruído de fundo.
+    if (opts.pressedButton) void speakQuickFeedback(NOTHING_HEARD_NOTICE);
     return { userInputText: '', reply: '', ignored: true, reason: 'noise', sttMs };
   }
 
@@ -2480,7 +2483,9 @@ const server = createProtectedServer(async (req, res, urlObj, requestBody) => {
   if (pathname === '/api/pipeline/voice' && req.method === 'POST') {
     try {
       let audioBuffer = requestBody;
+      const pressedButton = req.headers['x-voice-trigger'] === 'button';
       if (!audioBuffer || audioBuffer.length < 100) {
+        if (pressedButton) void speakQuickFeedback(NOTHING_HEARD_NOTICE);
         res.writeHead(400, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: 'Buffer de áudio vazio ou insuficiente' }));
         return;
@@ -2505,6 +2510,7 @@ const server = createProtectedServer(async (req, res, urlObj, requestBody) => {
       const responsePayload = await processVoiceAudioBuffer(audioBuffer, trace, {
         wakeWordRequired: wakeMode === 'required',
         source,
+        pressedButton,
       });
 
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });

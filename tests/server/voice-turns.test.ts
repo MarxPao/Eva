@@ -1,0 +1,30 @@
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { VoiceServer, sleep } from '../helpers/voice-server';
+
+const eva = new VoiceServer();
+
+beforeAll(async () => {
+  await eva.start();
+  await eva.openPage();
+}, 30_000);
+beforeEach(() => eva.reset());
+afterAll(() => eva.dispose());
+
+describe('Áudio vazio', () => {
+  it('quem apertou o botão ouve que nada foi entendido', async () => {
+    for (const body of [new Uint8Array(4000), new Uint8Array(20)]) {
+      await eva.reset({ sttText: '' });
+      await eva.post('/api/pipeline/voice', body, { 'X-Wake-Word-Mode': 'direct', 'X-Voice-Trigger': 'button' });
+      await sleep(100);
+      expect(eva.spoken().join()).toMatch(/não ouvi/i);
+    }
+  });
+
+  it('na escuta contínua, silêncio e ruído não fazem a Eva falar sozinha', async () => {
+    eva.setMode({ sttText: '' });
+    await eva.voice({ 'X-Wake-Word-Mode': 'required' });
+    await eva.voice({ 'X-Wake-Word-Mode': 'direct' }); // janela logo após uma resposta
+    await sleep(100);
+    expect(eva.spoken()).toEqual([]);
+  });
+});

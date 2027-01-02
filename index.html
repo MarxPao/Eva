@@ -3881,7 +3881,7 @@
         return new Blob(chunks, { type: fallbackMime || recorder?.mimeType || 'audio/webm' });
       }
 
-      async function sendVoiceBlobToPipeline(audioBlob, { wakeMode, vadCutoffMs }) {
+      async function sendVoiceBlobToPipeline(audioBlob, { wakeMode, vadCutoffMs, pressedButton }) {
         state.mic.inFlightVoice = true;
         state.isTranscribing = true;
         streamedChunksCount = 0;
@@ -3894,6 +3894,7 @@
               'Content-Type': audioBlob.type || 'audio/webm',
               'X-Wake-Word-Mode': wakeMode,
               'X-Voice-Source': 'pc',
+              ...(pressedButton ? { 'X-Voice-Trigger': 'button' } : {}),
               'X-VAD-Cutoff-Elapsed-Ms': String(Math.round(vadCutoffMs || 700)),
             },
             body: audioBlob,
@@ -3959,7 +3960,7 @@
           return;
         }
 
-        await sendVoiceBlobToPipeline(audioBlob, { wakeMode: 'direct', vadCutoffMs });
+        await sendVoiceBlobToPipeline(audioBlob, { wakeMode: 'direct', vadCutoffMs, pressedButton: true });
       }
 
       async function startPcVoiceCapture() {
