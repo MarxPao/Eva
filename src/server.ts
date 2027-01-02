@@ -466,6 +466,27 @@ interface AudioStreamSession {
 
 let activeStreamSession: AudioStreamSession | null = null;
 
+const BOARD_DROP_NOTICE_WAIT_MS = 8_000;
+let boardDropNotice: ReturnType<typeof setTimeout> | null = null;
+
+/** Descarta a fala que a placa não terminou de enviar e pede para repetir assim que houver onde falar. */
+function discardCutSpeech(): void {
+  if (!activeStreamSession) return;
+  activeStreamSession = null;
+  console.warn('[WS Streaming T1] Fala descartada: a placa parou de enviar no meio.');
+  broadcastToClients(JSON.stringify({ type: 'voice_status', state: 'idle', message: 'A fala chegou cortada' }));
+  if (boardDropNotice) clearTimeout(boardDropNotice);
+  // A placa costuma voltar em poucos segundos; sem ela, o aviso sai só pela página.
+  boardDropNotice = setTimeout(speakBoardDropNotice, BOARD_DROP_NOTICE_WAIT_MS);
+}
+
+function speakBoardDropNotice(): void {
+  if (!boardDropNotice) return;
+  clearTimeout(boardDropNotice);
+  boardDropNotice = null;
+  void speakQuickFeedback('A conexão com a placa caiu no meio da sua fala. Pode repetir?');
+}
+
 function isContainerAudio(buf: Buffer): boolean {
   if (buf.length >= 4) {
     const head = buf.subarray(0, 4);
@@ -1012,6 +1033,7 @@ function startEsp32Bridge() {
   if (espWsClient) {
     const oldWs = espWsClient;
     espWsClient = null;
+    discardCutSpeech();
     try {
       oldWs.onopen = null;
       oldWs.onmessage = null;
@@ -1034,6 +1056,7 @@ function startEsp32Bridge() {
       console.log(`[ESP32 Bridge] Conectado ao hardware em ${wsUrl}`);
       try { ws.send(JSON.stringify({ cmd: 'dsp', ...audioTuning })); } catch {}
       broadcastToClients(JSON.stringify({ type: 'hw_status', connected: true, ip: ESP32_IP }));
+      speakBoardDropNotice();
     };
 
     ws.onmessage = async (event: any) => {
@@ -1161,6 +1184,7 @@ function startEsp32Bridge() {
       if (espWsClient !== ws) return;
       isEspWsConnected = false;
       broadcastToClients(JSON.stringify({ type: 'hw_status', connected: false, ip: ESP32_IP }));
+      discardCutSpeech();
       scheduleEsp32Reconnect(3000);
     };
 
