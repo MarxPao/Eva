@@ -843,10 +843,17 @@ export class EvaStore {
 
   public startReminderScheduler(
     onTrigger: (reminder: StoredReminder) => void | Promise<void>,
-    intervalMs = 5000
+    intervalMs = 5000,
+    canDeliver: () => boolean = () => true
   ): () => void {
     const timer = setInterval(async () => {
-      const due = this.checkDueReminders(new Date());
+      if (!canDeliver()) return;
+      let due: StoredReminder[] = [];
+      try {
+        due = this.checkDueReminders(new Date());
+      } catch (err) {
+        console.error('[EvaStore] Erro ao verificar lembretes; nova tentativa em seguida:', err);
+      }
       for (const rem of due) {
         try {
           await onTrigger(rem);

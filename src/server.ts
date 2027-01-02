@@ -64,6 +64,7 @@ import { applyUserTimezone } from './core/timezone';
 import { resolveProviderKeys } from './core/providers/key-pool';
 import { mediaController } from './core/media/media-controller';
 import { searchYouTubeVideos, fetchYouTubePlaylistByUrl } from './tools/low-risk/youtube-media';
+import { buildAlertText } from './core/memory/alert-text';
 import { evaStore } from './core/memory/eva-store';
 import { lifeOsStore, parseDurationMs } from './core/memory/life-os-store';
 import { actionsStore, normalizeBrazilianPhone } from './core/memory/actions-store';
@@ -2688,48 +2689,37 @@ server.listen(PORT, '0.0.0.0', () => {
     console.warn('[Task 4 Pre-Warm] Aviso ao pré-aquecer:', err);
   });
 
-  const speakAlert = async (spokenText: string, tag: string) => {
-    try {
-      const ttsRes = await voicePipeline['ttsOrchestrator'].execute(
-        (tts) => tts.synthesize(spokenText),
-        tag
-      );
-      const audioBuffer = ttsRes.result.audioBuffer;
-      broadcastToClients(
-        JSON.stringify({
-          type: 'audio_sentence_chunk',
-          index: 0,
-          data: audioBuffer.toString('base64'),
-          format: 'audio/mpeg',
-        })
-      );
-      enqueueMp3ForEsp32(audioBuffer);
-    } catch (err) {
-      console.warn(`[${tag}] Falha ao sintetizar áudio do alerta:`, err);
-    }
-  };
+  // Um alerta só conta como dado se alguém pôde ouvir: sem página nem placa, ele espera.
+  const hasListener = () => isEspWsConnected || sseClients.size > 0;
+  const ALERT_CHECK_MS = 2_000;
 
   // Agendador persistente de lembretes com disparo por voz
-  evaStore.startReminderScheduler(async (rem) => {
-    console.log(`[Lembrete Disparado] ⏰ "${rem.texto}" (${rem.quando})`);
-    broadcastToClients(JSON.stringify({ type: 'reminder_triggered', reminder: rem }));
-    await speakAlert(`Lembrete da EVA: ${rem.texto}`, 'Reminder_TTS');
-  });
+  evaStore.startReminderScheduler(
+    async (rem) => {
+      console.log(`[Lembrete Disparado] ⏰ "${rem.texto}" (${rem.quando})`);
+      broadcastToClients(JSON.stringify({ type: 'reminder_triggered', reminder: rem }));
+      await speakQuickFeedback(buildAlertText('lembrete', rem.texto, rem.triggerAtIso));
+    },
+    ALERT_CHECK_MS,
+    hasListener
+  );
 
-  // Agendador em tempo real (2s) para Despertadores e Cronômetros locais
+  // Despertadores e cronômetros locais
   setInterval(async () => {
-    const dueAlarms = lifeOsStore.checkDueAlarms(new Date());
-    for (const alarm of dueAlarms) {
-      console.log(`[Despertador Disparado] ⏰ ${alarm.horario} — "${alarm.rotulo}"`);
-      broadcastToClients(JSON.stringify({ type: 'alarm_triggered', alarm }));
-      await speakAlert(`Despertador das ${alarm.horario}: ${alarm.rotulo}.`, 'Alarm_TTS');
+    if (!hasListener()) return;
+    try {
+      for (const alarm of lifeOsStore.checkDueAlarms(new Date())) {
+        console.log(`[Despertador Disparado] ⏰ ${alarm.horario} — "${alarm.rotulo}"`);
+        broadcastToClients(JSON.stringify({ type: 'alarm_triggered', alarm }));
+        await speakQuickFeedback(buildAlertText('despertador', alarm.rotulo, alarm.proximoDisparoIso));
+      }
+      for (const timer of lifeOsStore.checkDueTimers(new Date())) {
+        console.log(`[Cronômetro Finalizado] ⏱️ "${timer.rotulo}"`);
+        broadcastToClients(JSON.stringify({ type: 'timer_triggered', timer }));
+        await speakQuickFeedback(buildAlertText('cronometro', timer.rotulo, timer.terminaEmIso));
+      }
+    } catch (err) {
+      console.error('[Alertas] Erro ao verificar despertadores; nova tentativa em seguida:', err);
     }
-
-    const dueTimers = lifeOsStore.checkDueTimers(new Date());
-    for (const timer of dueTimers) {
-      console.log(`[Cronômetro Finalizado] ⏱️ "${timer.rotulo}"`);
-      broadcastToClients(JSON.stringify({ type: 'timer_triggered', timer }));
-      await speakAlert(`Seu cronômetro ${timer.rotulo} terminou!`, 'Timer_TTS');
-    }
-  }, 2000);
+  }, ALERT_CHECK_MS);
 });
