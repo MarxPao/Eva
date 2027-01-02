@@ -539,12 +539,33 @@ function reportTranscriptionFailure(continuousListening: boolean): void {
   void speakQuickFeedback(notice);
 }
 
+interface VoiceInputOptions {
+  wakeWordRequired?: boolean;
+  source?: string;
+  pressedButton?: boolean;
+}
+
+/** Quanto uma fala espera pela transcrição da anterior antes de passar na frente. */
+const TRANSCRIPT_ORDER_WAIT_MS = 3_000;
+const DUPLICATE_UTTERANCE_MS = 5_000;
+let utteranceSeq = 0;
+let transcriptOrder: Promise<void> = Promise.resolve();
+let lastAcceptedUtterance: { seq: number; source?: string; words: string; at: number } | null = null;
+
+const wordsOnly = (text: string) => text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+
 async function processVoiceAudioBuffer(
   audioBuffer: Buffer,
   trace: PipelineTrace,
-  opts: { wakeWordRequired?: boolean; source?: string; pressedButton?: boolean } = {}
+  opts: VoiceInputOptions = {}
 ) {
   const tStart = Date.now();
+  const seq = ++utteranceSeq;
+  const previousTranscript = transcriptOrder;
+  let transcriptHandled = () => {};
+  const thisTranscript = new Promise<void>((resolve) => { transcriptHandled = resolve; });
+  transcriptOrder = Promise.all([previousTranscript, thisTranscript]).then(() => {});
+
   broadcastToClients(JSON.stringify({
     type: 'voice_status',
     state: 'processing',
@@ -565,13 +586,32 @@ async function processVoiceAudioBuffer(
       'Pipeline_Voice_STT'
     );
   } catch (err) {
+    transcriptHandled();
     reportTranscriptionFailure(!!opts.wakeWordRequired);
     throw err;
   }
   const sttMs = Date.now() - tStt0;
   trace.mark('t2');
 
-  let userInputText = (sttResult.result.text || '').trim();
+  // Falas quase simultâneas são tratadas na ordem em que foram ditas, não na ordem em que a transcrição volta.
+  await Promise.race([previousTranscript, new Promise((resolve) => setTimeout(resolve, TRANSCRIPT_ORDER_WAIT_MS))]);
+  const turn = handleTranscript((sttResult.result.text || '').trim(), seq, { trace, sttMs, tStart }, opts);
+  transcriptHandled();
+  return turn;
+}
+
+/** Decide o que fazer com uma fala transcrita. Não espera nada antes de decidir, para manter a ordem das falas. */
+async function handleTranscript(
+  userInputText: string,
+  seq: number,
+  { trace, sttMs, tStart }: { trace: PipelineTrace; sttMs: number; tStart: number },
+  opts: VoiceInputOptions
+) {
+  const discard = (reason: string) => {
+    console.log(`[STT] Fala descartada (${reason}).`);
+    broadcastToClients(JSON.stringify({ type: 'stt_heard', text: userInputText, accepted: false, reason, sttMs }));
+    return { userInputText: '', reply: '', ignored: true, reason, sttMs };
+  };
 
   if (userInputText) {
     console.log(`[STT Ouvido] (${sttMs}ms${opts.source ? ` · ${opts.source}` : ''}): "${userInputText}"`);
@@ -597,6 +637,17 @@ async function processVoiceAudioBuffer(
     // Só quem apertou o botão espera resposta; no microfone aberto isto é ruído de fundo.
     if (opts.pressedButton) void speakQuickFeedback(NOTHING_HEARD_NOTICE);
     return { userInputText: '', reply: '', ignored: true, reason: 'noise', sttMs };
+  }
+
+  if (lastAcceptedUtterance && seq < lastAcceptedUtterance.seq) return discard('superseded');
+  // Com os dois microfones ligados, a mesma frase chega pelo computador e pela placa.
+  if (
+    lastAcceptedUtterance &&
+    lastAcceptedUtterance.source !== opts.source &&
+    Date.now() - lastAcceptedUtterance.at < DUPLICATE_UTTERANCE_MS &&
+    lastAcceptedUtterance.words === wordsOnly(userInputText)
+  ) {
+    return discard('duplicate');
   }
 
   // 2.0 Costura semântica de fala (ESP32): se havia uma frase incompleta aguardando continuação, mescla!
@@ -807,6 +858,7 @@ async function processVoiceAudioBuffer(
     }
   }
 
+  lastAcceptedUtterance = { seq, source: opts.source, words: wordsOnly(userInputText), at: Date.now() };
   return executeConfirmedVoiceTurn(userInputText, trace, sttMs, tStart);
 }
 
