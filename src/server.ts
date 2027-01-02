@@ -60,6 +60,7 @@ import {
   StreamingMp3ToPcm,
   EspStreamClock,
 } from './pipeline/esp32-speaker';
+import { applyUserTimezone } from './core/timezone';
 import { resolveProviderKeys } from './core/providers/key-pool';
 import { mediaController } from './core/media/media-controller';
 import { searchYouTubeVideos, fetchYouTubePlaylistByUrl } from './tools/low-risk/youtube-media';
@@ -96,6 +97,7 @@ function setCachedTts(text: string, buffer: Buffer) {
 }
 
 dotenv.config();
+applyUserTimezone();
 
 const PORT = parseInt(process.env.PORT || '8080', 10);
 const GROQ_API_KEYS = resolveProviderKeys('GROQ');

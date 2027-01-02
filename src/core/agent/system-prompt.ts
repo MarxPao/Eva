@@ -3,11 +3,12 @@
  */
 
 import { evaStore } from '../memory/eva-store';
+import { getUserTimezone } from '../timezone';
 import { systemTelemetry } from '../instrumentation/system-telemetry';
 
 export function getDynamicTemporalContext(): string {
   const now = new Date();
-  const timeZone = 'America/Sao_Paulo';
+  const timeZone = getUserTimezone();
   const dataExtenso = new Intl.DateTimeFormat('pt-BR', {
     timeZone,
     weekday: 'long',
@@ -24,7 +25,7 @@ export function getDynamicTemporalContext(): string {
 
   return `CONTEXTO TEMPORAL EM TEMPO REAL:
 - Data e dia: ${dataExtenso}
-- Horário atual: ${horaExtenso} (horário de Brasília)
+- Horário atual: ${horaExtenso} (fuso ${timeZone})
 Você sabe com exatidão que horas são e qual o dia de hoje. Se perguntada, informe imediatamente de forma natural.`;
 }
 

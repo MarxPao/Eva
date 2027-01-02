@@ -1,8 +1,9 @@
 import { z } from 'zod';
+import { getUserTimezone } from '../../core/timezone';
 import { ToolDefinition } from '../../core/tools/types';
 
 export const ConsultarDataHoraSchema = z.object({
-  fusoHorario: z.string().optional().describe('Fuso horário opcional, padrão America/Sao_Paulo'),
+  fusoHorario: z.string().optional().describe('Fuso horário opcional, padrão: o fuso do usuário'),
 });
 
 export type ConsultarDataHoraInput = z.infer<typeof ConsultarDataHoraSchema>;
@@ -22,7 +23,7 @@ export const consultarDataHoraTool: ToolDefinition<ConsultarDataHoraInput, DataH
   requiresConfirmation: false,
   schema: ConsultarDataHoraSchema,
   execute: async (params) => {
-    const timeZone = params.fusoHorario || 'America/Sao_Paulo';
+    const timeZone = params.fusoHorario || getUserTimezone();
     const now = new Date();
 
     const horaFormatada = new Intl.DateTimeFormat('pt-BR', {
